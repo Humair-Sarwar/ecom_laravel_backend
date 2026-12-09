@@ -224,6 +224,7 @@ class TenantSchemaService
                 $table->boolean('is_on_sale')->nullable()->default(false);
                 $table->boolean('is_published')->default(true);
                 $table->boolean('is_serialized')->default(false);
+                $table->jsonb('specs')->nullable();
                 $table->uuid('parent_product_id')->nullable();
                 $table->uuid('business_id')->nullable();
                 $table->boolean('is_deleted')->default(false);
@@ -239,6 +240,11 @@ class TenantSchemaService
             if (!$tenantSchema->hasColumn('products', 'is_serialized')) {
                 $tenantSchema->table('products', function (Blueprint $table) {
                     $table->boolean('is_serialized')->default(false);
+                });
+            }
+            if (!$tenantSchema->hasColumn('products', 'specs')) {
+                $tenantSchema->table('products', function (Blueprint $table) {
+                    $table->jsonb('specs')->nullable();
                 });
             }
         }
@@ -598,10 +604,15 @@ class TenantSchemaService
                 $table->string('order_process_name', 150)->nullable();
                 $table->decimal('subtotal', 15, 2)->default(0.00);
                 $table->decimal('discount_amount', 15, 2)->default(0.00);
+                $table->decimal('order_discount_amount', 15, 2)->default(0.00);
                 $table->decimal('tax_amount', 15, 2)->default(0.00);
                 $table->decimal('total_amount', 15, 2)->default(0.00);
                 $table->decimal('paid_amount', 15, 2)->default(0.00);
                 $table->decimal('balance_amount', 15, 2)->default(0.00);
+                $table->decimal('cash_paid', 15, 2)->default(0.00);
+                $table->decimal('card_paid', 15, 2)->default(0.00);
+                $table->decimal('bank_paid', 15, 2)->default(0.00);
+                $table->decimal('change_amount', 15, 2)->default(0.00);
                 $table->text('notes')->nullable();
                 $table->uuid('created_by')->nullable()->index();
                 $table->string('created_by_name', 150)->nullable();
@@ -637,6 +648,19 @@ class TenantSchemaService
                 $table->timestamps();
             });
             $tablesCreated[] = 'pos_order_items';
+        }
+
+        // 27. Provision 'product_barcodes' table
+        if (!$tenantSchema->hasTable('product_barcodes')) {
+            $tenantSchema->create('product_barcodes', function (Blueprint $table) {
+                $table->uuid('id')->primary();
+                $table->uuid('product_id')->index();
+                $table->uuid('business_id')->nullable()->index();
+                $table->string('barcode', 150)->index();
+                $table->boolean('is_default')->default(false);
+                $table->timestamps();
+            });
+            $tablesCreated[] = 'product_barcodes';
         }
         $reportProgress($totalSteps, 'completed', true);
 

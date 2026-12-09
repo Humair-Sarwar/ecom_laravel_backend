@@ -52,6 +52,7 @@ Route::prefix('vendor')->middleware(['auth:sanctum', 'user_type:2', 'set_tenant_
     Route::post('/pos/update-product', [ProductController::class, 'updatePosProduct']);
     Route::post('/pos/update-price', [ProductController::class, 'updatePosPrice']);
     Route::get('/pos/product-stock-history/{id}', [ProductController::class, 'getPosProductStockHistory']);
+    Route::get('/pos/product-sales-history/{id}', [ProductController::class, 'getPosProductSalesHistory']);
     Route::post('/pos/adjust-product-stock', [ProductController::class, 'adjustPosProductStock']);
     Route::post('/pos/update-barcode', [ProductController::class, 'updatePosBarcode']);
     Route::post('/pos/delete-barcode', [ProductController::class, 'deletePosBarcode']);
@@ -63,10 +64,17 @@ Route::prefix('vendor')->middleware(['auth:sanctum', 'user_type:2', 'set_tenant_
     Route::patch('/pos/cart/items/{itemId}', [PosCartController::class, 'updateItem']);
     Route::delete('/pos/cart/items/{itemId}', [PosCartController::class, 'removeItem']);
     Route::delete('/pos/cart', [PosCartController::class, 'clearCart']);
+    Route::post('/pos/cart/order-discount', [PosCartController::class, 'updateOrderDiscount']);
+    Route::post('/pos/cart/process-payment', [PosCartController::class, 'processPayment']);
     Route::post('/pos/cart/save-status', [PosCartController::class, 'saveStatus']);
     Route::get('/pos/orders', [PosCartController::class, 'listOrders']);
+    Route::get('/pos/orders/find-receipt', [PosCartController::class, 'findOrderByReceipt']);
+    Route::post('/pos/orders/open-by-receipt', [PosCartController::class, 'openOrderByReceipt']);
     Route::post('/pos/orders/{id}/load-to-cart', [PosCartController::class, 'loadOrderToCart']);
     Route::post('/pos/orders/bulk-delete', [PosCartController::class, 'deleteOrders']);
+    Route::get('/pos/products/{productId}/reserved-stock', [PosCartController::class, 'reservedStock']);
+    Route::get('/pos/end-of-day', [PosCartController::class, 'getEndOfDay']);
+    Route::post('/pos/end-of-day', [PosCartController::class, 'submitEndOfDay']);
     Route::post('/product/step1', [ProductController::class, 'createProductStep1']);
     Route::put('/product/type/update', [ProductController::class, 'updateProductType']);
     Route::get('/product/type/get/{id}', [ProductController::class, 'getProductType']);

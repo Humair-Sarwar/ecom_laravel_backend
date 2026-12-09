@@ -8,6 +8,7 @@ use App\Http\Controllers\SystemUser\UserController;
 use App\Http\Controllers\SystemUser\BusinessController;
 use App\Http\Controllers\SystemUser\BusinessGroupController;
 use App\Http\Controllers\SystemUser\DashboardController;
+use App\Http\Controllers\SystemUser\DbBackupController;
 use Illuminate\Support\Facades\Route;
 
 // Public System User Auth Routes
@@ -74,4 +75,11 @@ Route::prefix('systemuser')->middleware(['auth:sanctum', 'user_type:3'])->group(
     Route::put('/business-groups/{id}', [BusinessGroupController::class, 'update']);
     Route::patch('/business-groups/{id}/toggle-status', [BusinessGroupController::class, 'toggleStatus']);
     Route::delete('/business-groups/{id}', [BusinessGroupController::class, 'destroy']);
+
+    // Database Backups Management
+    Route::get('/backups', [DbBackupController::class, 'index']);
+    Route::post('/backups', [DbBackupController::class, 'store']);
+    Route::put('/backups/settings', [DbBackupController::class, 'updateSettings']);
+    Route::get('/backups/{id}/download', [DbBackupController::class, 'download']);
+    Route::delete('/backups/{id}', [DbBackupController::class, 'destroy']);
 });
