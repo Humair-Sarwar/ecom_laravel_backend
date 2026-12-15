@@ -81,10 +81,29 @@ class DailyExpenseController extends Controller
     }
 
     /**
+     * Get the timestamp of the latest submitted End of Day closing for the business.
+     */
+    private function getLastEndOfDayClosingAt($businessId): ?string
+    {
+        if (!\Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')) {
+            return null;
+        }
+        return \Illuminate\Support\Facades\DB::table('pos_end_of_day_closings')
+            ->where('business_id', (string) $businessId)
+            ->orderByDesc('created_at')
+            ->value('created_at');
+    }
+
+    /**
      * Format a DailyExpense record consistently for JSON output.
      */
-    private function formatExpense(DailyExpense $expense): array
+    private function formatExpense(DailyExpense $expense, ?string $lastClosingAt = null): array
     {
+        $isClosed = false;
+        if ($lastClosingAt && $expense->created_at) {
+            $isClosed = $expense->created_at->lte(\Carbon\Carbon::parse($lastClosingAt));
+        }
+
         return [
             'id' => $expense->id,
             'business_id' => $expense->business_id,
@@ -95,6 +114,7 @@ class DailyExpenseController extends Controller
             'transaction_type' => strtolower((string) $expense->transaction_type),
             'description' => $expense->description ?? '',
             'in_store_payment' => (bool) $expense->in_store_payment,
+            'is_closed' => $isClosed,
             'created_by' => $expense->created_by,
             'created_by_name' => $expense->created_by_name ?: 'Vendor',
             'created_at' => $expense->created_at?->toIso8601String(),
@@ -134,6 +154,14 @@ class DailyExpenseController extends Controller
             $query->where('transaction_type', strtolower((string) $request->input('transaction_type')));
         }
 
+        $lastClosingAt = $this->getLastEndOfDayClosingAt($business->id);
+
+        if (filter_var($request->input('unclosed_only', false), FILTER_VALIDATE_BOOLEAN)) {
+            if ($lastClosingAt) {
+                $query->where('created_at', '>', $lastClosingAt);
+            }
+        }
+
         $totalExpenses = DailyExpense::where('business_id', $business->id)
             ->where('is_deleted', false)
             ->count();
@@ -145,7 +173,7 @@ class DailyExpenseController extends Controller
             ->paginate($perPage, ['*'], 'page', $page);
 
         $formatted = collect($paginator->items())
-            ->map(fn (DailyExpense $item) => $this->formatExpense($item))
+            ->map(fn (DailyExpense $item) => $this->formatExpense($item, $lastClosingAt))
             ->values();
 
         return response()->json([
@@ -231,6 +259,11 @@ class DailyExpenseController extends Controller
             return response()->json(['status' => false, 'message' => 'Daily expense not found'], 404);
         }
 
+        $lastClosingAt = $this->getLastEndOfDayClosingAt($business->id);
+        if ($lastClosingAt && $expense->created_at && $expense->created_at->lte(\Carbon\Carbon::parse($lastClosingAt))) {
+            return response()->json(['status' => false, 'message' => 'Cannot edit an expense after Daily Closing has been submitted.'], 422);
+        }
+
         $resolved = $this->validateAndResolveExpenseType($request, $business);
         if (isset($resolved['error'])) {
             return $resolved['error'];
@@ -274,6 +307,11 @@ class DailyExpenseController extends Controller
 
         if (!$expense) {
             return response()->json(['status' => false, 'message' => 'Daily expense not found'], 404);
+        }
+
+        $lastClosingAt = $this->getLastEndOfDayClosingAt($business->id);
+        if ($lastClosingAt && $expense->created_at && $expense->created_at->lte(\Carbon\Carbon::parse($lastClosingAt))) {
+            return response()->json(['status' => false, 'message' => 'Cannot delete an expense after Daily Closing has been submitted.'], 422);
         }
 
         $expense->is_deleted = true;

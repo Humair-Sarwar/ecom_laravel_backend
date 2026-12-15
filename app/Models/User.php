@@ -71,4 +71,16 @@ class User extends Authenticatable
             'last_login_at' => 'datetime',
         ];
     }
+
+    /**
+     * Record the user's latest login timestamp, IP address, and device/user-agent.
+     */
+    public function recordLastLogin(\Illuminate\Http\Request $request): void
+    {
+        $this->forceFill([
+            'last_login_at' => now(),
+            'last_login_ip' => $request->ip(),
+            'last_login_device' => substr((string) $request->userAgent(), 0, 255) ?: null,
+        ])->save();
+    }
 }

@@ -13,7 +13,8 @@ class AttributeController extends Controller
     public function index(Request $request){
         $search = $request->search;
         $perPage = $request->per_page ?? 10;
-        $query = Attribute::where('business_id', auth()->user()->id)->where('is_deleted', false)->with(['terms', 'media', 'categories']);
+        $query = Attribute::whereIn('business_id', $this->allowedBusinessIds($request))->where('is_deleted', false)->with(['terms', 'media', 'categories']);
+        $this->scopeTenantBusiness($query, 'attributes', $request);
 
         if($search){
             $query->where('title', 'like', "%{$search}%");
@@ -60,15 +61,16 @@ class AttributeController extends Controller
             'image_id' => $request->image_id,
             'design' => $request->design,
             'is_active_for_buy' => $request->is_active_for_buy ? 1 : 0,
-            'business_id' => auth()->user()->id,
+            'business_id' => $this->activeBusinessId($request),
             'attribute_slug' => $request->title,
         ]);
+        $this->assignTenantBusinessId($attribute, 'attributes', $request);
         $attribute->load('media');
         foreach ($request->category_ids as $category_id) {
     DB::table('attribute_term_categories')->insert([
         'attribute_id' => $attribute->id,
         'category_id' => $category_id,
-        'business_id' => auth()->id(),
+        'business_id' => $this->activeBusinessId($request),
     ]);
 }
         return response()->json([
@@ -94,7 +96,7 @@ class AttributeController extends Controller
                 'error' => $validateAttribute->errors()->all()
             ], 422);
         }
-        $attribute = Attribute::where('business_id', auth()->id())
+        $attribute = Attribute::whereIn('business_id', $this->allowedBusinessIds($request))
     ->where('id', $id)
     ->with('categories')
     ->first();
@@ -115,7 +117,7 @@ class AttributeController extends Controller
 
     public function updateAttribute(Request $request)
 {
-    $attribute = Attribute::where('business_id', auth()->id())->where('id', $request->id)
+    $attribute = Attribute::whereIn('business_id', $this->allowedBusinessIds($request))->where('id', $request->id)
         ->where('id', $request->id)
         ->first();
 
@@ -126,20 +128,21 @@ class AttributeController extends Controller
         ], 404);
     }
 
+    $activeBizId = $this->activeBusinessId($request);
     $attribute->update(['title' => $request->title,
             'sub_title' => $request->sub_title,
             'description' => $request->description,
             'image_id' => $request->image_id,
             'design' => $request->design,
             'is_active_for_buy' => $request->is_active_for_buy ? 1 : 0,
-            'business_id' => auth()->user()->id,
+            'business_id' => $activeBizId,
             'attribute_slug' => $request->title]);
 
     // update categories
     if ($request->has('category_ids')) {
         $attribute->categories()->syncWithPivotValues(
     $request->category_ids,
-    ['business_id' => auth()->id()]
+    ['business_id' => $activeBizId]
 );
     }
 

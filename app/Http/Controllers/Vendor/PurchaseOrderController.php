@@ -20,11 +20,15 @@ class PurchaseOrderController extends Controller
      */
     public function index(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId();
 
-        $query = PurchaseOrder::where('business_id', $businessId)
-            ->where('is_deleted', false)
-            ->with(['supplier', 'items.product.parentProduct']);
+        $query = $this->scopeTenantBusiness(
+            PurchaseOrder::where('business_id', $businessId)
+                ->where('is_deleted', false)
+                ->with(['supplier', 'items.product.parentProduct']),
+            'purchase_orders',
+            $request
+        );
 
         // Filter by status: when omitted on Purchase Orders, exclude unfinished drafts
         if ($request->filled('status')) {
@@ -70,10 +74,14 @@ class PurchaseOrderController extends Controller
 
         // Attach payment breakdowns for each order (Cash, Card, Bank) from SupplierLedger
         $orderNos = $orders->pluck('order_no')->filter()->all();
-        $ledgerPayments = SupplierLedger::where('business_id', $businessId)
-            ->whereIn('reference_no', $orderNos)
-            ->where('transaction_type', 'payment')
-            ->where('is_deleted', false)
+        $ledgerPayments = $this->scopeTenantBusiness(
+            SupplierLedger::where('business_id', $businessId)
+                ->whereIn('reference_no', $orderNos)
+                ->where('transaction_type', 'payment')
+                ->where('is_deleted', false),
+            'supplier_ledgers',
+            $request
+        )
             ->get()
             ->groupBy('reference_no');
 
@@ -150,13 +158,16 @@ class PurchaseOrderController extends Controller
     /**
      * Soft-delete (discard) an unfinished purchase order draft.
      */
-    public function destroyDraft($id)
+    public function destroyDraft(Request $request, $id)
     {
-        $businessId = auth()->id();
-        $draft = PurchaseOrder::where('business_id', $businessId)
-            ->where('status', 'draft')
-            ->where('is_deleted', false)
-            ->find($id);
+        $businessId = $this->activeBusinessId();
+        $draft = $this->scopeTenantBusiness(
+            PurchaseOrder::where('business_id', $businessId)
+                ->where('status', 'draft')
+                ->where('is_deleted', false),
+            'purchase_orders',
+            $request
+        )->find($id);
 
         if (!$draft) {
             return response()->json([
@@ -178,7 +189,7 @@ class PurchaseOrderController extends Controller
      */
     public function searchProducts(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId();
         $query = trim((string) $request->input('search', ''));
 
         $results = [];
@@ -186,9 +197,13 @@ class PurchaseOrderController extends Controller
         // 1. Search regular catalog Products
         // Only show published products with manage stock enabled (apply_stock_strictly = true)
         // In variable product cases, only show child variations whose parent has manage stock enabled
-        $productQuery = Product::where('business_id', $businessId)
-            ->where('is_deleted', false)
-            ->where('is_published', true)
+        $productQuery = $this->scopeTenantBusiness(
+            Product::where('business_id', $businessId)
+                ->where('is_deleted', false)
+                ->where('is_published', true),
+            'products',
+            $request
+        )
             ->where(function ($q) {
                 // Either simple products (apply_stock_strictly = true)
                 $q->where(function ($sub) {
@@ -317,8 +332,12 @@ class PurchaseOrderController extends Controller
         }
 
         // 2. Search Lab Items (Inventory items)
-        $labQuery = LabItem::where('business_id', $businessId)
-            ->where('is_deleted', false)
+        $labQuery = $this->scopeTenantBusiness(
+            LabItem::where('business_id', $businessId)
+                ->where('is_deleted', false),
+            'lab_items',
+            $request
+        )
             ->with(['category', 'brand'])
             ->limit(20);
 
@@ -367,7 +386,7 @@ class PurchaseOrderController extends Controller
      */
     public function checkImei(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId();
         $imei = trim((string) $request->input('imei', ''));
 
         if ($imei === '') {
@@ -380,9 +399,10 @@ class PurchaseOrderController extends Controller
         $excludeOrderId = $request->input('exclude_order_id');
 
         // 1. Check in purchase_order_items (exact match or in comma-separated list) for this business
-        $existsInPurchases = PurchaseOrderItem::whereHas('purchaseOrder', function ($q) use ($businessId, $excludeOrderId) {
+        $existsInPurchases = PurchaseOrderItem::whereHas('purchaseOrder', function ($q) use ($businessId, $excludeOrderId, $request) {
             $q->where('business_id', $businessId)
               ->where('is_deleted', false);
+            $this->scopeTenantBusiness($q, 'purchase_orders', $request);
             if (!empty($excludeOrderId)) {
                 $q->where('id', '!=', $excludeOrderId);
             }
@@ -394,10 +414,13 @@ class PurchaseOrderController extends Controller
         ->exists();
 
         // 2. Also check if products or variations use this sku
-        $existsInProducts = Product::where('business_id', $businessId)
-            ->where('is_deleted', false)
-            ->where('product_sku', $imei)
-            ->exists();
+        $existsInProducts = $this->scopeTenantBusiness(
+            Product::where('business_id', $businessId)
+                ->where('is_deleted', false)
+                ->where('product_sku', $imei),
+            'products',
+            $request
+        )->exists();
 
         $exists = $existsInPurchases || $existsInProducts;
 
@@ -413,7 +436,7 @@ class PurchaseOrderController extends Controller
      */
     public function store(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId();
         $user = auth()->user();
         $requestedStatus = $request->input('status', 'completed');
         $isDraft = ($requestedStatus === 'draft');
@@ -446,10 +469,13 @@ class PurchaseOrderController extends Controller
         $draftId = $request->input('draft_id');
         $existingDraft = null;
         if (!empty($draftId)) {
-            $existingDraft = PurchaseOrder::where('business_id', $businessId)
-                ->where('status', 'draft')
-                ->where('is_deleted', false)
-                ->find($draftId);
+            $existingDraft = $this->scopeTenantBusiness(
+                PurchaseOrder::where('business_id', $businessId)
+                    ->where('status', 'draft')
+                    ->where('is_deleted', false),
+                'purchase_orders',
+                $request
+            )->find($draftId);
 
             if (!$existingDraft) {
                 return response()->json([
@@ -459,9 +485,12 @@ class PurchaseOrderController extends Controller
             }
         }
 
-        $supplier = Supplier::where('business_id', $businessId)
-            ->where('is_deleted', false)
-            ->find($request->input('supplier_id'));
+        $supplier = $this->scopeTenantBusiness(
+            Supplier::where('business_id', $businessId)
+                ->where('is_deleted', false),
+            'suppliers',
+            $request
+        )->find($request->input('supplier_id'));
 
         if (!$supplier) {
             return response()->json([
@@ -478,9 +507,10 @@ class PurchaseOrderController extends Controller
             foreach ($itemsData as $it) {
                 $imei = trim((string) ($it['imei_serial_no'] ?? ''));
                 if ($imei !== '') {
-                    $existsInPurchases = PurchaseOrderItem::whereHas('purchaseOrder', function ($q) use ($businessId, $existingDraft) {
+                    $existsInPurchases = PurchaseOrderItem::whereHas('purchaseOrder', function ($q) use ($businessId, $existingDraft, $request) {
                         $q->where('business_id', $businessId)
                           ->where('is_deleted', false);
+                        $this->scopeTenantBusiness($q, 'purchase_orders', $request);
                         if ($existingDraft) {
                             $q->where('id', '!=', $existingDraft->id);
                         }
@@ -566,6 +596,7 @@ class PurchaseOrderController extends Controller
                 $order = $existingDraft;
             } else {
                 $order = PurchaseOrder::create($orderAttributes);
+                $this->assignTenantBusinessId($order, 'purchase_orders', $request);
             }
 
             // Save Items
@@ -603,13 +634,21 @@ class PurchaseOrderController extends Controller
                 // Increment stock only for items ready for sell and when order is completed
                 if ($status === 'completed' && $isReady && !empty($it['product_id'])) {
                     if (isset($it['type']) && $it['type'] === 'lab_item') {
-                        $lab = LabItem::where('business_id', $businessId)->find($it['product_id']);
+                        $lab = $this->scopeTenantBusiness(
+                            LabItem::where('business_id', $businessId),
+                            'lab_items',
+                            $request
+                        )->find($it['product_id']);
                         if ($lab) {
                             $lab->increment('stock', $qty);
                             $lab->update(['last_cost' => $unitCost]);
                         }
                     } else {
-                        $prod = Product::where('business_id', $businessId)->find($it['product_id']);
+                        $prod = $this->scopeTenantBusiness(
+                            Product::where('business_id', $businessId),
+                            'products',
+                            $request
+                        )->find($it['product_id']);
                         if ($prod) {
                             $prod->increment('stock_quantity', $qty);
                         }
@@ -623,7 +662,7 @@ class PurchaseOrderController extends Controller
                 $runningBalance = $initialSupplierBalance + $grandTotal;
 
                 // Entry 1: The Purchase Order entry (increases balance by grand total)
-                SupplierLedger::create([
+                $poLedger = SupplierLedger::create([
                     'business_id' => $businessId,
                     'supplier_id' => $supplier->id,
                     'reference_no' => $orderNo,
@@ -639,6 +678,7 @@ class PurchaseOrderController extends Controller
                     'created_by_name' => $user->name ?? $user->email ?? 'Vendor',
                     'created_at' => now()->subSeconds(10),
                 ]);
+                $this->assignTenantBusinessId($poLedger, 'supplier_ledgers', $request);
 
                 // Payment entries: separate record for Cash, Bank, Card
                 // Process in chronological order (Cash first, then Bank, then Card) with increasing timestamps so they display stacked in reverse chronological order:
@@ -656,7 +696,7 @@ class PurchaseOrderController extends Controller
 
                 foreach ($paymentSplits as $split) {
                     $runningBalance = max(0.00, $runningBalance - $split['amount']);
-                    SupplierLedger::create([
+                    $payLedger = SupplierLedger::create([
                         'business_id' => $businessId,
                         'supplier_id' => $supplier->id,
                         'reference_no' => $orderNo,
@@ -672,6 +712,7 @@ class PurchaseOrderController extends Controller
                         'created_by_name' => $user->name ?? $user->email ?? 'Vendor',
                         'created_at' => now()->subSeconds($split['seconds']),
                     ]);
+                    $this->assignTenantBusinessId($payLedger, 'supplier_ledgers', $request);
                 }
 
                 $supplier->update(['balance' => $runningBalance]);
@@ -698,11 +739,15 @@ class PurchaseOrderController extends Controller
     /**
      * Show single Purchase Order with items and supplier.
      */
-    public function show($id)
+    public function show(Request $request, $id)
     {
-        $businessId = auth()->id();
-        $order = PurchaseOrder::where('business_id', $businessId)
-            ->where('is_deleted', false)
+        $businessId = $this->activeBusinessId();
+        $order = $this->scopeTenantBusiness(
+            PurchaseOrder::where('business_id', $businessId)
+                ->where('is_deleted', false),
+            'purchase_orders',
+            $request
+        )
             ->with(['items', 'supplier'])
             ->find($id);
 
@@ -713,11 +758,15 @@ class PurchaseOrderController extends Controller
             ], 404);
         }
 
-        $payments = SupplierLedger::where('business_id', $businessId)
-            ->where('supplier_id', $order->supplier_id)
-            ->where('reference_no', $order->order_no)
-            ->where('transaction_type', 'payment')
-            ->where('is_deleted', false)
+        $payments = $this->scopeTenantBusiness(
+            SupplierLedger::where('business_id', $businessId)
+                ->where('supplier_id', $order->supplier_id)
+                ->where('reference_no', $order->order_no)
+                ->where('transaction_type', 'payment')
+                ->where('is_deleted', false),
+            'supplier_ledgers',
+            $request
+        )
             ->orderBy('created_at', 'asc')
             ->get();
 
@@ -733,12 +782,16 @@ class PurchaseOrderController extends Controller
     /**
      * Show single Purchase Order by order_no (useful for Ledger reference receipts).
      */
-    public function showByOrderNo($orderNo)
+    public function showByOrderNo(Request $request, $orderNo)
     {
-        $businessId = auth()->id();
-        $order = PurchaseOrder::where('business_id', $businessId)
-            ->where('is_deleted', false)
-            ->where('order_no', $orderNo)
+        $businessId = $this->activeBusinessId();
+        $order = $this->scopeTenantBusiness(
+            PurchaseOrder::where('business_id', $businessId)
+                ->where('is_deleted', false)
+                ->where('order_no', $orderNo),
+            'purchase_orders',
+            $request
+        )
             ->with(['items', 'supplier'])
             ->first();
 
@@ -750,11 +803,15 @@ class PurchaseOrderController extends Controller
         }
 
         // Fetch payment logs associated with this purchase order
-        $payments = SupplierLedger::where('business_id', $businessId)
-            ->where('supplier_id', $order->supplier_id)
-            ->where('reference_no', $orderNo)
-            ->where('transaction_type', 'payment')
-            ->where('is_deleted', false)
+        $payments = $this->scopeTenantBusiness(
+            SupplierLedger::where('business_id', $businessId)
+                ->where('supplier_id', $order->supplier_id)
+                ->where('reference_no', $orderNo)
+                ->where('transaction_type', 'payment')
+                ->where('is_deleted', false),
+            'supplier_ledgers',
+            $request
+        )
             ->orderBy('created_at', 'asc')
             ->get();
 
@@ -772,7 +829,7 @@ class PurchaseOrderController extends Controller
      */
     public function getMultipleOrders(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId();
         $orderNos = $request->input('order_nos', []);
 
         if (empty($orderNos)) {
@@ -782,9 +839,13 @@ class PurchaseOrderController extends Controller
             ], 200);
         }
 
-        $orders = PurchaseOrder::where('business_id', $businessId)
-            ->where('is_deleted', false)
-            ->whereIn('order_no', (array) $orderNos)
+        $orders = $this->scopeTenantBusiness(
+            PurchaseOrder::where('business_id', $businessId)
+                ->where('is_deleted', false)
+                ->whereIn('order_no', (array) $orderNos),
+            'purchase_orders',
+            $request
+        )
             ->with(['items', 'supplier'])
             ->get();
 
@@ -799,10 +860,14 @@ class PurchaseOrderController extends Controller
      */
     public function receiveItems(Request $request, $id)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId();
 
-        $order = PurchaseOrder::where('business_id', $businessId)
-            ->where('is_deleted', false)
+        $order = $this->scopeTenantBusiness(
+            PurchaseOrder::where('business_id', $businessId)
+                ->where('is_deleted', false),
+            'purchase_orders',
+            $request
+        )
             ->with(['items', 'supplier'])
             ->find($id);
 
@@ -866,11 +931,19 @@ class PurchaseOrderController extends Controller
 
                 // Increment live product or lab item stock
                 if (!empty($item->product_id)) {
-                    $prod = Product::where('business_id', $businessId)->find($item->product_id);
+                    $prod = $this->scopeTenantBusiness(
+                        Product::where('business_id', $businessId),
+                        'products',
+                        $request
+                    )->find($item->product_id);
                     if ($prod) {
                         $prod->increment('stock_quantity', $receiveQty);
                     } else {
-                        $lab = LabItem::where('business_id', $businessId)->find($item->product_id);
+                        $lab = $this->scopeTenantBusiness(
+                            LabItem::where('business_id', $businessId),
+                            'lab_items',
+                            $request
+                        )->find($item->product_id);
                         if ($lab) {
                             $lab->increment('stock', $receiveQty);
                         }
@@ -925,9 +998,13 @@ class PurchaseOrderController extends Controller
      */
     public function update(Request $request, $id)
     {
-        $businessId = auth()->id();
-        $order = PurchaseOrder::where('business_id', $businessId)
-            ->where('is_deleted', false)
+        $businessId = $this->activeBusinessId();
+        $order = $this->scopeTenantBusiness(
+            PurchaseOrder::where('business_id', $businessId)
+                ->where('is_deleted', false),
+            'purchase_orders',
+            $request
+        )
             ->with(['items'])
             ->find($id);
 
@@ -990,11 +1067,19 @@ class PurchaseOrderController extends Controller
                             $itemUpdate['received_at'] = now();
 
                             if ($order->status === 'completed' && !empty($item->product_id)) {
-                                $prod = Product::where('business_id', $businessId)->find($item->product_id);
+                                $prod = $this->scopeTenantBusiness(
+                                    Product::where('business_id', $businessId),
+                                    'products',
+                                    $request
+                                )->find($item->product_id);
                                 if ($prod) {
                                     $prod->increment('stock_quantity', $qty);
                                 } else {
-                                    $lab = LabItem::where('business_id', $businessId)->find($item->product_id);
+                                    $lab = $this->scopeTenantBusiness(
+                                        LabItem::where('business_id', $businessId),
+                                        'lab_items',
+                                        $request
+                                    )->find($item->product_id);
                                     if ($lab) {
                                         $lab->increment('stock', $qty);
                                     }
@@ -1008,12 +1093,20 @@ class PurchaseOrderController extends Controller
                             $itemUpdate['received_at'] = null;
 
                             if ($order->status === 'completed' && !empty($item->product_id) && $prevReceived > 0) {
-                                $prod = Product::where('business_id', $businessId)->find($item->product_id);
+                                $prod = $this->scopeTenantBusiness(
+                                    Product::where('business_id', $businessId),
+                                    'products',
+                                    $request
+                                )->find($item->product_id);
                                 if ($prod) {
                                     $newStock = max(0, (int) $prod->stock_quantity - $prevReceived);
                                     $prod->update(['stock_quantity' => $newStock]);
                                 } else {
-                                    $lab = LabItem::where('business_id', $businessId)->find($item->product_id);
+                                    $lab = $this->scopeTenantBusiness(
+                                        LabItem::where('business_id', $businessId),
+                                        'lab_items',
+                                        $request
+                                    )->find($item->product_id);
                                     if ($lab) {
                                         $newStock = max(0, (int) $lab->stock - $prevReceived);
                                         $lab->update(['stock' => $newStock]);

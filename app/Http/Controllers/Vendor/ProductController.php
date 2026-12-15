@@ -32,10 +32,11 @@ class ProductController extends Controller
         $searchByCategory = $request->search_by_category;
 
         $perPage = $request->per_page ?? 10;
-        $query = Product::where('business_id', auth()->user()->id)
+        $query = Product::whereIn('business_id', $this->allowedBusinessIds($request))
             ->where('is_deleted', false)
-            ->where('parent_product_id', null)
-            ->with([
+            ->where('parent_product_id', null);
+        $this->scopeTenantBusiness($query, 'products', $request);
+        $query->with([
                 'category',
                 'brand',
                 'variations' => function ($q) {
@@ -161,17 +162,18 @@ class ProductController extends Controller
         'get_stock_alert' => $request->get_stock_alert,
         'is_serialized' => (bool) ($request->is_serialized ?? false),
         'description' => $request->description,
-        'business_id' => auth()->user()->id,
+        'business_id' => $this->activeBusinessId($request),
         'regular_price' => 0,
         'sale_price' => 0,
         'product_slug' => $request->title
         ]);
+        $this->assignTenantBusinessId($data, 'products', $request);
         if ($request->has('product_image_ids')) {
         foreach ($request->product_image_ids as $image_id) {
             DB::table('product_images')->insert([
                 'product_id' => $data->id,
                 'media_id' => $image_id,
-                'business_id' => auth()->id(),
+                'business_id' => $this->activeBusinessId($request),
             ]);
         }
     }
@@ -194,7 +196,7 @@ class ProductController extends Controller
                 'error' => $validateRequest->errors()->all()
             ], 422);
         }
-        $data = Product::where('business_id', auth()->user()->id)->where('id', $request->product_id)->update(['product_type' => $request->type]);
+        $data = Product::whereIn('business_id', $this->allowedBusinessIds($request))->where('id', $request->product_id)->update(['product_type' => $request->type]);
         return response()->json([
             'status' => true,
             'message' => 'Record successfully updated!',
@@ -204,7 +206,7 @@ class ProductController extends Controller
     }
 
     public function getProductType(Request $request, $id){
-        $product = Product::where('business_id', auth()->user()->id)->where('id', $id)->select(['product_type', 'id'])->first();
+        $product = Product::whereIn('business_id', $this->allowedBusinessIds($request))->where('id', $id)->select(['product_type', 'id'])->first();
 
         return response()->json([
             'status' => true,
@@ -214,7 +216,7 @@ class ProductController extends Controller
     }
 
     public function createProductStep2(Request $request){
-        $query = Product::where('business_id', auth()->user()->id)->where('id', $request->id)->first();
+        $query = Product::whereIn('business_id', $this->allowedBusinessIds($request))->where('id', $request->id)->first();
         if (!$query) {
             return response()->json([
                 'status' => false,
@@ -237,7 +239,13 @@ class ProductController extends Controller
                 'product_sku' => [
                     'required',
                     'string',
-                    Rule::unique('products', 'product_sku')->ignore($request->id),
+                    Rule::unique('products', 'product_sku')
+                        ->where(function ($query) use ($request) {
+                            $query->where('is_deleted', false)
+                                  ->whereIn('business_id', $this->allowedBusinessIds($request));
+                            return $this->scopeTenantBusiness($query, 'products', $request);
+                        })
+                        ->ignore($request->id),
                 ],
                 'regular_price' => 'required|numeric',
                 'sale_price' => 'required|numeric',
@@ -342,7 +350,7 @@ class ProductController extends Controller
     }
 
     public function editProductStep1(Request $request, $id){
-        $product = Product::where('id', $id)->where('business_id', auth()->user()->id)->with(['media', 'category'])->first();
+        $product = Product::where('id', $id)->whereIn('business_id', $this->allowedBusinessIds($request))->with(['media', 'category'])->first();
 
         if(!$product){
             return response()->json([
@@ -387,7 +395,7 @@ class ProductController extends Controller
             ], 422);
         }
 
-        $product = Product::where('business_id', auth()->id())
+        $product = Product::whereIn('business_id', $this->allowedBusinessIds($request))
             ->where('id', $request->id)
             ->first();
 
@@ -416,10 +424,11 @@ class ProductController extends Controller
             ]);
 
         if ($request->filled('product_image_ids')) {
+            $activeBizId = $this->activeBusinessId($request);
             $product->media()->sync(
                 collect($request->product_image_ids)
                     ->mapWithKeys(fn($id) => [
-                        $id => ['business_id' => auth()->id()]
+                        $id => ['business_id' => $activeBizId]
                     ])
                     ->toArray()
             );
@@ -433,7 +442,7 @@ class ProductController extends Controller
     }
 
     public function editProductSimpleStep2(Request $request, $id){
-        $product = Product::where('id', $id)->where('business_id', auth()->user()->id)->first();
+        $product = Product::where('id', $id)->whereIn('business_id', $this->allowedBusinessIds($request))->first();
 
         if(!$product){
             return response()->json([
@@ -506,7 +515,7 @@ class ProductController extends Controller
                 'attribute_id' => $request->attribute_id,
                 'term_id' => $term_id,
             ], [
-                'business_id' => auth()->user()->id,
+                'business_id' => $this->activeBusinessId($request),
                 'sort_order' => 0,
             ]);
         }
@@ -517,10 +526,11 @@ class ProductController extends Controller
     }
 
     public function getSelectedAttributeTerms($product_id) {
+        $allowedIds = $this->allowedBusinessIds();
         $data = ProductAttributeTerm::with(['attribute', 'term', 'mediaTerms'])
             ->where('product_id', $product_id)
-            ->where(function ($q) {
-                $q->where('business_id', auth()->user()->id)
+            ->where(function ($q) use ($allowedIds) {
+                $q->whereIn('business_id', $allowedIds)
                   ->orWhereNull('business_id');
             })
             ->orderBy('sort_order', 'asc')
@@ -557,7 +567,7 @@ class ProductController extends Controller
 
         $termImage = ProductAttributeTerm::where('product_id', $request->product_id)
             ->where('term_id', $request->term_id)
-            ->where('business_id', auth()->user()->id)
+            ->whereIn('business_id', $this->allowedBusinessIds($request))
             ->first();
 
         if ($termImage) {
@@ -637,7 +647,7 @@ class ProductController extends Controller
 
     $attributeTerm = ProductAttributeTerm::where('product_id', $request->product_id)
         ->where('term_id', $request->term_id)
-        ->where('business_id', auth()->user()->id)
+        ->whereIn('business_id', $this->allowedBusinessIds($request))
         ->first();
 
     if (!$attributeTerm || !$attributeTerm->image_id) {
@@ -655,7 +665,7 @@ class ProductController extends Controller
 
     $updatedRows = Product::whereIn('id', $childProductIds)
         ->where('parent_product_id', $request->product_id)
-        ->where('business_id', auth()->user()->id)
+        ->whereIn('business_id', $this->allowedBusinessIds($request))
         ->update(['image_id' => $sourceImageId]);
 
     return response()->json([
@@ -679,7 +689,7 @@ class ProductController extends Controller
         ]);
 
         $parentId = $request->product_id;
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId($request);
 
         $parentProduct = DB::table('products')->where('id', $parentId)->first();
 
@@ -870,7 +880,7 @@ class ProductController extends Controller
         try {
             $deleted = ProductAttributeTerm::where('product_id', $request->product_id)
                 ->where('attribute_id', $request->attribute_id)
-                ->where('business_id', auth()->id()) 
+                ->whereIn('business_id', $this->allowedBusinessIds($request))
                 ->delete();
 
             if ($deleted) {
@@ -951,7 +961,7 @@ class ProductController extends Controller
     try {
         $deleted = ProductAttributeTerm::where('product_id', $request->product_id)
             ->where('term_id', $request->term_id)
-            ->where('business_id', auth()->id()) // Security check
+            ->whereIn('business_id', $this->allowedBusinessIds($request)) // Security check
             ->delete();
 
         if ($deleted) {
@@ -996,9 +1006,9 @@ class ProductController extends Controller
 
     public function productPublishUpdate(Request $request){
         $isPublished = filter_var($request->is_published, FILTER_VALIDATE_BOOLEAN) || (int) $request->is_published === 1;
-        $businessId = auth()->user()->id;
+        $allowedIds = $this->allowedBusinessIds($request);
 
-        $targetProduct = Product::where('business_id', $businessId)
+        $targetProduct = Product::whereIn('business_id', $allowedIds)
             ->where('id', $request->id)
             ->first();
 
@@ -1006,7 +1016,7 @@ class ProductController extends Controller
             ? $targetProduct->parent_product_id
             : $request->id;
 
-        Product::where('business_id', $businessId)
+        Product::whereIn('business_id', $allowedIds)
             ->where('id', $rootProductId)
             ->update(['is_published' => $isPublished]);
 
@@ -1165,9 +1175,10 @@ class ProductController extends Controller
     /**
      * Collect a category ID and all of its active descendant category IDs for the vendor.
      */
-    protected function getDescendantCategoryIds(string $businessId, string $rootCategoryId): array
+    protected function getDescendantCategoryIds(array|string $businessIds, string $rootCategoryId): array
     {
-        $allCategories = Category::where('business_id', $businessId)
+        $ids = is_array($businessIds) ? $businessIds : [$businessIds];
+        $allCategories = Category::whereIn('business_id', $ids)
             ->where('is_deleted', false)
             ->get(['id', 'parent_category_id']);
 
@@ -1238,7 +1249,7 @@ class ProductController extends Controller
      */
     public function posProducts(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->allowedBusinessIds($request);
         $hotList = $request->query('hot_list');
         $categoryParam = $request->query('category');
         $categoryId = $request->query('category_id');
@@ -1247,11 +1258,12 @@ class ProductController extends Controller
         $stockStatus = trim((string) $request->query('stock_status', 'All'));
         $publishStatus = trim((string) $request->query('status', 'Published'));
 
-        $baseQuery = Product::where('business_id', $businessId)
+        $baseQuery = Product::whereIn('business_id', $businessId)
             ->where('is_deleted', false)
             ->where('is_published', strtolower($publishStatus) !== 'draft')
-            ->whereNull('parent_product_id')
-            ->with([
+            ->whereNull('parent_product_id');
+        $this->scopeTenantBusiness($baseQuery, 'products', $request);
+        $baseQuery->with([
                 'category',
                 'brand',
                 'media',
@@ -1267,7 +1279,7 @@ class ProductController extends Controller
         // Filter by category (and its descendant subcategories) when a specific category is active
         $isAllCategory = ($categoryId === '1') || (strtolower((string) $categoryParam) === 'all');
         if ($categoryId && !$isAllCategory && $hotList !== 'true') {
-            $categoryIds = $this->getDescendantCategoryIds((string) $businessId, (string) $categoryId);
+            $categoryIds = $this->getDescendantCategoryIds($businessId, (string) $categoryId);
             $baseQuery->whereIn('category_id', $categoryIds);
         }
 
@@ -1882,7 +1894,7 @@ class ProductController extends Controller
      */
     public function quickAddPosProduct(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId($request);
         $user = auth()->user();
 
         $validator = Validator::make($request->all(), [
@@ -2030,6 +2042,7 @@ class ProductController extends Controller
             }
 
             $product = Product::create($productData);
+            $this->assignTenantBusinessId($product, 'products', $request);
 
             // Optionally create Purchase Order & Supplier Ledger entries
             if ($isPurchaseOrder && $request->filled('supplier_id')) {
@@ -2274,7 +2287,7 @@ class ProductController extends Controller
 
     public function updatePosProduct(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId($request);
         $validator = Validator::make($request->all(), [
             'id' => 'required|uuid',
             'title' => 'required|string|max:500',
@@ -2423,7 +2436,7 @@ class ProductController extends Controller
 
     public function updatePosPrice(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId($request);
         $validator = Validator::make($request->all(), [
             'id' => 'required|uuid',
             'variation_id' => 'nullable|uuid',
@@ -2475,7 +2488,7 @@ class ProductController extends Controller
 
     public function getPosProductStockHistory($id)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId($request);
         $product = Product::where('business_id', $businessId)
             ->where('is_deleted', false)
             ->find($id);
@@ -2534,6 +2547,9 @@ class ProductController extends Controller
             }
 
             foreach ($serialList as $sIdx => $serialVal) {
+                $availQty = ($item->received_at !== null || optional($po)->status === 'completed')
+                    ? max(0, $received)
+                    : ($received > 0 ? $received : $qty);
                 $purchases->push([
                     'id' => count($serialList) > 1 ? "{$item->id}_{$sIdx}" : $item->id,
                     'purchase_order_id' => $item->purchase_order_id,
@@ -2541,12 +2557,12 @@ class ProductController extends Controller
                     'supplier_name' => $supplierName,
                     'supplier' => $supplierPayload,
                     'quantity' => $qty,
-                    'available_qty' => $received > 0 ? $received : $qty,
+                    'available_qty' => $availQty,
                     'unit_price' => (float) ($item->unit_cost ?? 0),
                     'pack_price' => (float) ($item->pack_price ?? $item->unit_cost ?? 0),
                     'description' => $item->description ?: 'N/A',
                     'imei_serial_no' => $serialVal,
-                    'status' => ($received > 0 || $qty > 0) ? 'AVAILABLE' : 'UNAVAILABLE',
+                    'status' => $availQty > 0 ? 'AVAILABLE' : 'UNAVAILABLE',
                     'created_at' => $item->created_at ? $item->created_at->toIso8601String() : null,
                 ]);
             }
@@ -2573,7 +2589,7 @@ class ProductController extends Controller
 
     public function adjustPosProductStock(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId($request);
         $validator = Validator::make($request->all(), [
             'id' => 'required|uuid',
             'quantity_delta' => 'required|integer|not_in:0',
@@ -2634,7 +2650,7 @@ class ProductController extends Controller
 
     public function updatePosBarcode(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId($request);
         $validator = Validator::make($request->all(), [
             'id' => 'required|uuid',
             'product_sku' => 'required|string|max:120',
@@ -2808,7 +2824,7 @@ class ProductController extends Controller
 
     public function deletePosBarcode(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId($request);
         $validator = Validator::make($request->all(), [
             'id' => 'required|uuid',
             'barcode_id' => 'required|string|max:100',
@@ -2892,7 +2908,7 @@ class ProductController extends Controller
      */
     public function getPosProductSalesHistory(Request $request, $id)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId($request);
         $product = Product::where('id', $id)
             ->where('is_deleted', false)
             ->first();

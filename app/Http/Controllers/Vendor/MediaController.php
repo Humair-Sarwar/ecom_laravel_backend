@@ -11,7 +11,8 @@ class MediaController extends Controller
 {
     public function index(Request $request){
         $perPage = max(1, min((int) ($request->per_page ?? 10), 100));
-        $query = Media::where('business_id', auth()->user()->id);
+        $query = Media::whereIn('business_id', $this->allowedBusinessIds($request));
+        $this->scopeTenantBusiness($query, 'medias', $request);
         $medias = $query->orderBy('created_at', 'desc')->paginate($perPage);
         $from = $medias->total() > 0 ? (($medias->currentPage() - 1) * $medias->perPage() + 1) : 0;
         $to = min($medias->currentPage() * $medias->perPage(), $medias->total());
@@ -45,7 +46,8 @@ class MediaController extends Controller
 
         $fileName = time() . '_' . $file->getClientOriginalName();
         $path = $request->image->storeAs('images', $fileName, 'public');
-        $media = Media::create(['media_path' => $path, 'business_id' => auth()->user()->id]);
+        $media = Media::create(['media_path' => $path, 'business_id' => $this->activeBusinessId($request)]);
+        $this->assignTenantBusinessId($media, 'medias', $request);
 
         return response()->json([
                 'status' => true,
@@ -69,8 +71,9 @@ class MediaController extends Controller
 
     $media = Media::create([
         'media_path' => $path,
-        'business_id' => auth()->id()
+        'business_id' => $this->activeBusinessId($request)
     ]);
+    $this->assignTenantBusinessId($media, 'medias', $request);
 
     $uploadedFiles[] = [
         'id' => $media->id,

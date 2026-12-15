@@ -9,7 +9,7 @@ use Illuminate\Http\Request;
 class SiteMenuController extends Controller
 {
     public function getVendorMenu(Request $request){
-        $menu = SiteMenu::where('business_id', auth()->user()->id)->where('key', $request->key)->first();
+        $menu = SiteMenu::whereIn('business_id', $this->allowedBusinessIds($request))->where('key', $request->key)->first();
         
         return response()->json([
             'status' => 200,
@@ -22,7 +22,7 @@ class SiteMenuController extends Controller
     {
         $menu = SiteMenu::updateOrCreate(
             [
-                'business_id' => auth()->user()->id,
+                'business_id' => $this->activeBusinessId($request),
                 'key' => $request->key,
             ],
             [

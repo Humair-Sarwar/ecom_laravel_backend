@@ -14,13 +14,17 @@ class SupplierController extends Controller
      */
     public function index(Request $request)
     {
-        $userId = auth()->id();
+        $userId = $this->activeBusinessId();
         $perPage = max(1, (int) $request->input('per_page', 15));
         $page = max(1, (int) $request->input('page', 1));
         $search = trim($request->input('search', ''));
 
-        $query = Supplier::where('business_id', $userId)
-            ->where('is_deleted', false);
+        $query = $this->scopeTenantBusiness(
+            Supplier::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'suppliers',
+            $request
+        );
 
         if (!empty($search)) {
             $query->where(function ($q) use ($search) {
@@ -32,13 +36,19 @@ class SupplierController extends Controller
         }
 
         // Summary stats across all active suppliers for this business
-        $totalSuppliers = Supplier::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->count();
+        $totalSuppliers = $this->scopeTenantBusiness(
+            Supplier::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'suppliers',
+            $request
+        )->count();
 
-        $totalBalanceOwed = Supplier::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->sum('balance');
+        $totalBalanceOwed = $this->scopeTenantBusiness(
+            Supplier::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'suppliers',
+            $request
+        )->sum('balance');
 
         $paginator = $query->orderBy('created_at', 'desc')
             ->paginate($perPage, ['*'], 'page', $page);
@@ -87,16 +97,19 @@ class SupplierController extends Controller
             ], 422);
         }
 
-        $userId = auth()->id();
+        $userId = $this->activeBusinessId();
         $user = auth()->user();
 
         $isDefault = $request->boolean('is_default', false);
 
         // If setting as default, unset previous default supplier
         if ($isDefault) {
-            Supplier::where('business_id', $userId)
-                ->where('is_deleted', false)
-                ->update(['is_default' => false]);
+            $this->scopeTenantBusiness(
+                Supplier::where('business_id', $userId)
+                    ->where('is_deleted', false),
+                'suppliers',
+                $request
+            )->update(['is_default' => false]);
         }
 
         $supplier = Supplier::create([
@@ -115,6 +128,7 @@ class SupplierController extends Controller
             'is_active' => true,
             'is_deleted' => false,
         ]);
+        $this->assignTenantBusinessId($supplier, 'suppliers', $request);
 
         return response()->json([
             'status' => true,
@@ -126,12 +140,15 @@ class SupplierController extends Controller
     /**
      * Show single supplier details.
      */
-    public function show($id)
+    public function show(Request $request, $id)
     {
-        $userId = auth()->id();
-        $supplier = Supplier::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->find($id);
+        $userId = $this->activeBusinessId();
+        $supplier = $this->scopeTenantBusiness(
+            Supplier::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'suppliers',
+            $request
+        )->find($id);
 
         if (!$supplier) {
             return response()->json([
@@ -151,10 +168,13 @@ class SupplierController extends Controller
      */
     public function update(Request $request, $id)
     {
-        $userId = auth()->id();
-        $supplier = Supplier::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->find($id);
+        $userId = $this->activeBusinessId();
+        $supplier = $this->scopeTenantBusiness(
+            Supplier::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'suppliers',
+            $request
+        )->find($id);
 
         if (!$supplier) {
             return response()->json([
@@ -186,10 +206,13 @@ class SupplierController extends Controller
         $isDefault = $request->boolean('is_default', false);
 
         if ($isDefault && !$supplier->is_default) {
-            Supplier::where('business_id', $userId)
-                ->where('is_deleted', false)
-                ->where('id', '!=', $supplier->id)
-                ->update(['is_default' => false]);
+            $this->scopeTenantBusiness(
+                Supplier::where('business_id', $userId)
+                    ->where('is_deleted', false)
+                    ->where('id', '!=', $supplier->id),
+                'suppliers',
+                $request
+            )->update(['is_default' => false]);
         }
 
         $supplier->update([
@@ -214,12 +237,15 @@ class SupplierController extends Controller
     /**
      * Soft delete supplier.
      */
-    public function destroy($id)
+    public function destroy(Request $request, $id)
     {
-        $userId = auth()->id();
-        $supplier = Supplier::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->find($id);
+        $userId = $this->activeBusinessId();
+        $supplier = $this->scopeTenantBusiness(
+            Supplier::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'suppliers',
+            $request
+        )->find($id);
 
         if (!$supplier) {
             return response()->json([

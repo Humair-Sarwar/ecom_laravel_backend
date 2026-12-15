@@ -54,7 +54,7 @@ class ProductOptionController extends Controller
         }
 
         $this->ensureTableExists();
-        $businessId = (string) auth()->id();
+        $businessId = $this->activeBusinessId();
         $search = trim((string) $request->query('search', ''));
         $perPage = max(1, min(500, (int) $request->query('per_page', 10)));
 
@@ -110,7 +110,7 @@ class ProductOptionController extends Controller
         }
 
         $this->ensureTableExists();
-        $businessId = (string) auth()->id();
+        $businessId = $this->activeBusinessId();
         $title = trim((string) $request->input('title'));
 
         $exists = ProductOptionValue::where('business_id', $businessId)
@@ -167,7 +167,7 @@ class ProductOptionController extends Controller
         }
 
         $this->ensureTableExists();
-        $businessId = (string) auth()->id();
+        $businessId = $this->activeBusinessId();
 
         $item = ProductOptionValue::where('business_id', $businessId)
             ->where('option_type', $optionType)
@@ -200,7 +200,7 @@ class ProductOptionController extends Controller
         }
 
         $this->ensureTableExists();
-        $businessId = (string) auth()->id();
+        $businessId = $this->activeBusinessId();
 
         $item = ProductOptionValue::where('business_id', $businessId)
             ->where('option_type', $optionType)

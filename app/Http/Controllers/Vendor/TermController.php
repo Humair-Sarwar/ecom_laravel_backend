@@ -14,7 +14,8 @@ class TermController extends Controller
     public function index(Request $request, $id){
         $search = $request->search;
         $perPage = $request->per_page ?? 10;
-        $query = Term::where('business_id', auth()->user()->id)->where('attribute_id', $id)->where('is_deleted', false)->with('media');
+        $query = Term::whereIn('business_id', $this->allowedBusinessIds($request))->where('attribute_id', $id)->where('is_deleted', false)->with('media');
+        $this->scopeTenantBusiness($query, 'terms', $request);
 
         if($search){
             $query->where('title', 'like', "%{$search}%");
@@ -51,7 +52,8 @@ class TermController extends Controller
                 'error' => $validateTerm->errors()->all()
             ], 422);
         }
-        $term = Term::create([...$request->all(), 'business_id' => auth()->user()->id, 'term_slug' => $request->title]);
+        $term = Term::create([...$request->all(), 'business_id' => $this->activeBusinessId($request), 'term_slug' => $request->title]);
+        $this->assignTenantBusinessId($term, 'terms', $request);
         return response()->json([
             'status' => true,
             'message' => 'Term created successfully!',
@@ -61,7 +63,7 @@ class TermController extends Controller
 
 
     public function editTerm(Request $request, $id){
-        $term = Term::where('business_id', auth()->user()->id)->where('id', $id)->with('media')->first();
+        $term = Term::whereIn('business_id', $this->allowedBusinessIds($request))->where('id', $id)->with('media')->first();
         if(!$term){
             return response()->json([
                 'status' => false,
@@ -90,7 +92,7 @@ class TermController extends Controller
                 'error' => $validateTerm->errors()->all()
             ], 422);
         }
-        $term =  Term::where('business_id', auth()->user()->id)->where('id', $request->id);
+        $term = Term::whereIn('business_id', $this->allowedBusinessIds($request))->where('id', $request->id);
         $data = $term->update([...$request->all(), 'term_slug' => $request->title]);
         // $term->refresh();
         return response()->json([
@@ -139,7 +141,7 @@ class TermController extends Controller
 
     public function seriesIndex(Request $request)
     {
-        $businessId = (string) auth()->id();
+        $businessId = $this->activeBusinessId();
         $seriesAttr = $this->getOrCreateSeriesAttribute($businessId);
 
         $search = trim((string) $request->query('search', ''));
@@ -179,7 +181,7 @@ class TermController extends Controller
 
     public function seriesStore(Request $request)
     {
-        $businessId = (string) auth()->id();
+        $businessId = $this->activeBusinessId();
         $validator = Validator::make($request->all(), [
             'title' => 'required|string|max:300',
         ]);
@@ -231,7 +233,7 @@ class TermController extends Controller
 
     public function seriesUpdate(Request $request, $id)
     {
-        $businessId = (string) auth()->id();
+        $businessId = $this->activeBusinessId();
         $validator = Validator::make($request->all(), [
             'title' => 'required|string|max:300',
         ]);
@@ -271,7 +273,7 @@ class TermController extends Controller
 
     public function seriesDestroy($id)
     {
-        $businessId = (string) auth()->id();
+        $businessId = $this->activeBusinessId();
         $term = Term::where('business_id', $businessId)
             ->where('id', $id)
             ->where('is_deleted', false)
