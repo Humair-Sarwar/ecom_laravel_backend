@@ -19,7 +19,7 @@ class CategoryController extends Controller
               ->with(['parent', 'children' => $activeFilter]);
     };
 
-    $categories = Category::where('business_id', auth()->user()->id)
+    $categoriesQuery = Category::whereIn('business_id', $this->allowedBusinessIds($request))
         ->where('is_active_for_buy', 1)
         ->where('is_deleted', false)
         ->where('level', 0)
@@ -28,8 +28,9 @@ class CategoryController extends Controller
             'coverMedia',
             'parent',
             'children' => $activeFilter
-        ])
-        ->get();
+        ]);
+    $this->scopeTenantBusiness($categoriesQuery, 'categories', $request);
+    $categories = $categoriesQuery->get();
 
     return response()->json([
         'status' => true,
@@ -47,9 +48,10 @@ class CategoryController extends Controller
     'max:255',
     Rule::unique('categories', 'category_slug')
         ->ignore($this->category_id ?? null) 
-        ->where(function ($query) {
-            return $query->where('is_deleted', 0)
-                         ->where('business_id', auth()->user()->id);
+        ->where(function ($query) use ($request) {
+            $query->where('is_deleted', 0)
+                  ->whereIn('business_id', $this->allowedBusinessIds($request));
+            return $this->scopeTenantBusiness($query, 'categories', $request);
         }),
 ],
             'sort_order' => 'required|integer',
@@ -80,7 +82,7 @@ class CategoryController extends Controller
             'meta_title' => $request->meta_title,
             'meta_description' => $request->meta_description,
             'page_description' => $request->page_description,
-            'business_id' => auth()->id(),
+            'business_id' => $this->activeBusinessId($request),
             'is_active_for_buy' => $request->is_active_for_buy ?? 1,
             'is_listing_switch_in_buy' => $request->is_listing_switch_in_buy ?? 1,
             'listing_design' => $request->listing_design ?? 1,
@@ -93,6 +95,7 @@ class CategoryController extends Controller
         }
 
         $category = Category::create($data);
+        $this->assignTenantBusinessId($category, 'categories', $request);
         $category->load(['media', 'coverMedia']);
 
         return response()->json([
@@ -104,7 +107,7 @@ class CategoryController extends Controller
     }
 
     public function editCategory(Request $request, $id){
-        $category = Category::where('id', $id)->where('business_id', auth()->user()->id)->with(['media', 'coverMedia'])->first();
+        $category = Category::where('id', $id)->whereIn('business_id', $this->allowedBusinessIds($request))->with(['media', 'coverMedia'])->first();
 
         if(!$category){
             return response()->json([
@@ -128,8 +131,10 @@ class CategoryController extends Controller
                 'required',
                 'string',
                 Rule::unique('categories', 'category_slug')
-                ->where(function ($query) {
-                    $query->where('is_deleted', 0);
+                ->where(function ($query) use ($request) {
+                    $query->where('is_deleted', 0)
+                          ->whereIn('business_id', $this->allowedBusinessIds($request));
+                    return $this->scopeTenantBusiness($query, 'categories', $request);
                 })->ignore($request->id),
             ],
             'sort_order' => 'required|integer',
@@ -160,7 +165,7 @@ class CategoryController extends Controller
             'meta_title' => $request->meta_title,
             'meta_description' => $request->meta_description,
             'page_description' => $request->page_description,
-            'business_id' => auth()->id(),
+            'business_id' => $this->activeBusinessId($request),
             'is_active_for_buy' => $request->is_active_for_buy ?? 1,
             'is_listing_switch_in_buy' => $request->is_listing_switch_in_buy ?? true,
             'listing_design' => $request->listing_design ?? 1,
@@ -175,7 +180,7 @@ class CategoryController extends Controller
         }
 
         $category = Category::where('id', $request->id)
-        ->where('business_id', auth()->id())
+        ->whereIn('business_id', $this->allowedBusinessIds($request))
         ->first();
 
         if (!$category) {
@@ -217,7 +222,7 @@ class CategoryController extends Controller
 
 public function deleteCategory(Request $request, $id) {
     $category = Category::where('id', $id)
-        ->where('business_id', auth()->user()->id)
+        ->whereIn('business_id', $this->allowedBusinessIds($request))
         ->first();
 
     if (!$category) {
@@ -277,10 +282,11 @@ private function deleteCategoryRecursive($category) {
             ->with(['children' => $activeFilter]);
         };
 
-        $query = Category::where('business_id', auth()->user()->id)
+        $query = Category::whereIn('business_id', $this->allowedBusinessIds($request))
             ->where('is_active_for_buy', 1)
             ->where('is_deleted', false)
             ->where('level', 0);
+        $this->scopeTenantBusiness($query, 'categories', $request);
 
         $query->with([
             'media',
@@ -331,14 +337,15 @@ private function deleteCategoryRecursive($category) {
               ->with(['children' => $activeFilter]);
         };
 
-        $categories = Category::where('business_id', auth()->user()->id)
+        $categoriesQuery = Category::whereIn('business_id', $this->allowedBusinessIds($request))
             ->where('is_active_for_buy', 1)
             ->where('is_deleted', false)
             ->where('level', 0)
             ->orderBy('sort_order', 'asc')
             ->orderBy('created_at', 'asc')
-            ->with(['children' => $activeFilter])
-            ->get();
+            ->with(['children' => $activeFilter]);
+        $this->scopeTenantBusiness($categoriesQuery, 'categories', $request);
+        $categories = $categoriesQuery->get();
 
         return response()->json([
             'status' => true,

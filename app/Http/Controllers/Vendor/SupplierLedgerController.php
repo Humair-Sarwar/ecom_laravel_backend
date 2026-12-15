@@ -16,10 +16,13 @@ class SupplierLedgerController extends Controller
      */
     public function index(Request $request, $supplierId)
     {
-        $userId = auth()->id();
-        $supplier = Supplier::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->find($supplierId);
+        $userId = $this->activeBusinessId();
+        $supplier = $this->scopeTenantBusiness(
+            Supplier::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'suppliers',
+            $request
+        )->find($supplierId);
 
         if (!$supplier) {
             return response()->json([
@@ -34,9 +37,13 @@ class SupplierLedgerController extends Controller
         $dateTo = $request->input('date_to');
         $onlyPo = $request->boolean('only_po', false);
 
-        $query = SupplierLedger::where('business_id', $userId)
-            ->where('supplier_id', $supplierId)
-            ->where('is_deleted', false);
+        $query = $this->scopeTenantBusiness(
+            SupplierLedger::where('business_id', $userId)
+                ->where('supplier_id', $supplierId)
+                ->where('is_deleted', false),
+            'supplier_ledgers',
+            $request
+        );
 
         if ($onlyPo) {
             $query->where('transaction_type', 'purchase_order');
@@ -58,25 +65,37 @@ class SupplierLedgerController extends Controller
         // 1. If date_from filter is provided, start_balance is the balance immediately prior to date_from
         // 2. If no date filter or across all time, start_balance represents initial recorded balance (such as previous_balance)
         if (!empty($dateFrom)) {
-            $priorPurchases = SupplierLedger::where('business_id', $userId)
-                ->where('supplier_id', $supplierId)
-                ->where('is_deleted', false)
+            $priorPurchases = $this->scopeTenantBusiness(
+                SupplierLedger::where('business_id', $userId)
+                    ->where('supplier_id', $supplierId)
+                    ->where('is_deleted', false),
+                'supplier_ledgers',
+                $request
+            )
                 ->whereDate('transaction_date', '<', $dateFrom)
                 ->sum('purchase_amount');
 
-            $priorPayments = SupplierLedger::where('business_id', $userId)
-                ->where('supplier_id', $supplierId)
-                ->where('is_deleted', false)
+            $priorPayments = $this->scopeTenantBusiness(
+                SupplierLedger::where('business_id', $userId)
+                    ->where('supplier_id', $supplierId)
+                    ->where('is_deleted', false),
+                'supplier_ledgers',
+                $request
+            )
                 ->whereDate('transaction_date', '<', $dateFrom)
                 ->sum('payment_amount');
 
             $startBalance = (float) $priorPurchases - (float) $priorPayments;
         } else {
             // Initial opening/start balance recorded for this supplier (e.g. from earliest previous_balance or opening entry)
-            $firstPreviousBalanceEntry = SupplierLedger::where('business_id', $userId)
-                ->where('supplier_id', $supplierId)
-                ->where('transaction_type', 'previous_balance')
-                ->where('is_deleted', false)
+            $firstPreviousBalanceEntry = $this->scopeTenantBusiness(
+                SupplierLedger::where('business_id', $userId)
+                    ->where('supplier_id', $supplierId)
+                    ->where('transaction_type', 'previous_balance')
+                    ->where('is_deleted', false),
+                'supplier_ledgers',
+                $request
+            )
                 ->orderBy('transaction_date', 'asc')
                 ->orderBy('created_at', 'asc')
                 ->first();
@@ -84,9 +103,13 @@ class SupplierLedgerController extends Controller
             if ($firstPreviousBalanceEntry) {
                 $startBalance = (float) $firstPreviousBalanceEntry->purchase_amount;
             } else {
-                $earliestEntry = SupplierLedger::where('business_id', $userId)
-                    ->where('supplier_id', $supplierId)
-                    ->where('is_deleted', false)
+                $earliestEntry = $this->scopeTenantBusiness(
+                    SupplierLedger::where('business_id', $userId)
+                        ->where('supplier_id', $supplierId)
+                        ->where('is_deleted', false),
+                    'supplier_ledgers',
+                    $request
+                )
                     ->orderBy('transaction_date', 'asc')
                     ->orderBy('created_at', 'asc')
                     ->first();
@@ -95,14 +118,18 @@ class SupplierLedgerController extends Controller
         }
 
         // Most recent payment eligible for "Update Last Payment" (only standalone payments made through + Payment modal, not PO payments)
-        $lastPayment = SupplierLedger::where('business_id', $userId)
-            ->where('supplier_id', $supplierId)
-            ->where('transaction_type', 'payment')
-            ->where(function ($q) {
-                $q->whereNull('description')
-                  ->orWhere('description', '!=', 'Purchase Order Payment');
-            })
-            ->where('is_deleted', false)
+        $lastPayment = $this->scopeTenantBusiness(
+            SupplierLedger::where('business_id', $userId)
+                ->where('supplier_id', $supplierId)
+                ->where('transaction_type', 'payment')
+                ->where(function ($q) {
+                    $q->whereNull('description')
+                      ->orWhere('description', '!=', 'Purchase Order Payment');
+                })
+                ->where('is_deleted', false),
+            'supplier_ledgers',
+            $request
+        )
             ->orderBy('transaction_date', 'desc')
             ->orderBy('created_at', 'desc')
             ->first();
@@ -137,7 +164,7 @@ class SupplierLedgerController extends Controller
      */
     public function purchasePayments(Request $request)
     {
-        $userId = auth()->id();
+        $userId = $this->activeBusinessId();
 
         $perPage = max(1, (int) $request->input('per_page', 15));
         $page = max(1, (int) $request->input('page', 1));
@@ -148,9 +175,12 @@ class SupplierLedgerController extends Controller
         $onlyPo = $request->boolean('only_po', false);
         $search = trim($request->input('search', ''));
 
-        $query = SupplierLedger::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->with(['supplier']);
+        $query = $this->scopeTenantBusiness(
+            SupplierLedger::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'supplier_ledgers',
+            $request
+        )->with(['supplier']);
 
         if (!empty($supplierId) && $supplierId !== 'all') {
             $query->where('supplier_id', $supplierId);
@@ -190,9 +220,12 @@ class SupplierLedgerController extends Controller
 
         // Start balance:
         if (!empty($dateFrom)) {
-            $priorQuery = SupplierLedger::where('business_id', $userId)
-                ->where('is_deleted', false)
-                ->whereDate('transaction_date', '<', $dateFrom);
+            $priorQuery = $this->scopeTenantBusiness(
+                SupplierLedger::where('business_id', $userId)
+                    ->where('is_deleted', false),
+                'supplier_ledgers',
+                $request
+            )->whereDate('transaction_date', '<', $dateFrom);
 
             if (!empty($supplierId) && $supplierId !== 'all') {
                 $priorQuery->where('supplier_id', $supplierId);
@@ -203,9 +236,13 @@ class SupplierLedgerController extends Controller
             $startBalance = (float) $priorPurchases - (float) $priorPayments;
         } else {
             // Opening balance: sum of opening balances (previous_balance entries)
-            $startBalanceQuery = SupplierLedger::where('business_id', $userId)
-                ->where('is_deleted', false)
-                ->where('transaction_type', 'previous_balance');
+            $startBalanceQuery = $this->scopeTenantBusiness(
+                SupplierLedger::where('business_id', $userId)
+                    ->where('is_deleted', false)
+                    ->where('transaction_type', 'previous_balance'),
+                'supplier_ledgers',
+                $request
+            );
 
             if (!empty($supplierId) && $supplierId !== 'all') {
                 $startBalanceQuery->where('supplier_id', $supplierId);
@@ -215,7 +252,11 @@ class SupplierLedgerController extends Controller
         }
 
         // End balance: current balance of suppliers
-        $endBalanceQuery = Supplier::where('business_id', $userId)->where('is_deleted', false);
+        $endBalanceQuery = $this->scopeTenantBusiness(
+            Supplier::where('business_id', $userId)->where('is_deleted', false),
+            'suppliers',
+            $request
+        );
         if (!empty($supplierId) && $supplierId !== 'all') {
             $endBalanceQuery->where('id', $supplierId);
         }
@@ -251,12 +292,15 @@ class SupplierLedgerController extends Controller
      */
     public function makePayment(Request $request, $supplierId)
     {
-        $userId = auth()->id();
+        $userId = $this->activeBusinessId();
         $user = auth()->user();
 
-        $supplier = Supplier::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->find($supplierId);
+        $supplier = $this->scopeTenantBusiness(
+            Supplier::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'suppliers',
+            $request
+        )->find($supplierId);
 
         if (!$supplier) {
             return response()->json(['status' => false, 'message' => 'Supplier not found'], 404);
@@ -302,6 +346,7 @@ class SupplierLedgerController extends Controller
                 'created_by' => $userId,
                 'created_by_name' => $user ? ($user->name ?? $user->email ?? 'Admin') : 'Admin',
             ]);
+            $this->assignTenantBusinessId($ledger, 'supplier_ledgers', $request);
 
             return response()->json([
                 'status' => true,
@@ -317,12 +362,15 @@ class SupplierLedgerController extends Controller
      */
     public function addPreviousBalance(Request $request, $supplierId)
     {
-        $userId = auth()->id();
+        $userId = $this->activeBusinessId();
         $user = auth()->user();
 
-        $supplier = Supplier::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->find($supplierId);
+        $supplier = $this->scopeTenantBusiness(
+            Supplier::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'suppliers',
+            $request
+        )->find($supplierId);
 
         if (!$supplier) {
             return response()->json(['status' => false, 'message' => 'Supplier not found'], 404);
@@ -366,6 +414,7 @@ class SupplierLedgerController extends Controller
                 'created_by' => $userId,
                 'created_by_name' => $user ? ($user->name ?? $user->email ?? 'Admin') : 'Admin',
             ]);
+            $this->assignTenantBusinessId($ledger, 'supplier_ledgers', $request);
 
             return response()->json([
                 'status' => true,
@@ -381,11 +430,14 @@ class SupplierLedgerController extends Controller
      */
     public function updateLastPayment(Request $request, $supplierId)
     {
-        $userId = auth()->id();
+        $userId = $this->activeBusinessId();
 
-        $supplier = Supplier::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->find($supplierId);
+        $supplier = $this->scopeTenantBusiness(
+            Supplier::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'suppliers',
+            $request
+        )->find($supplierId);
 
         if (!$supplier) {
             return response()->json(['status' => false, 'message' => 'Supplier not found'], 404);
@@ -407,11 +459,14 @@ class SupplierLedgerController extends Controller
             ], 422);
         }
 
-        $payment = SupplierLedger::where('business_id', $userId)
-            ->where('supplier_id', $supplierId)
-            ->where('transaction_type', 'payment')
-            ->where('is_deleted', false)
-            ->find($request->payment_id);
+        $payment = $this->scopeTenantBusiness(
+            SupplierLedger::where('business_id', $userId)
+                ->where('supplier_id', $supplierId)
+                ->where('transaction_type', 'payment')
+                ->where('is_deleted', false),
+            'supplier_ledgers',
+            $request
+        )->find($request->payment_id);
 
         if (!$payment) {
             return response()->json(['status' => false, 'message' => 'Payment transaction not found'], 404);
@@ -449,21 +504,27 @@ class SupplierLedgerController extends Controller
      */
     public function deletePayment(Request $request, $supplierId, $paymentId)
     {
-        $userId = auth()->id();
+        $userId = $this->activeBusinessId();
 
-        $supplier = Supplier::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->find($supplierId);
+        $supplier = $this->scopeTenantBusiness(
+            Supplier::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'suppliers',
+            $request
+        )->find($supplierId);
 
         if (!$supplier) {
             return response()->json(['status' => false, 'message' => 'Supplier not found'], 404);
         }
 
-        $payment = SupplierLedger::where('business_id', $userId)
-            ->where('supplier_id', $supplierId)
-            ->where('transaction_type', 'payment')
-            ->where('is_deleted', false)
-            ->find($paymentId);
+        $payment = $this->scopeTenantBusiness(
+            SupplierLedger::where('business_id', $userId)
+                ->where('supplier_id', $supplierId)
+                ->where('transaction_type', 'payment')
+                ->where('is_deleted', false),
+            'supplier_ledgers',
+            $request
+        )->find($paymentId);
 
         if (!$payment) {
             return response()->json(['status' => false, 'message' => 'Payment transaction not found'], 404);

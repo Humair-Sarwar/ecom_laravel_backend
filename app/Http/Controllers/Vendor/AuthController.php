@@ -55,6 +55,8 @@ class AuthController extends Controller
             }
         }
 
+        $activeBiz->loadMissing('country');
+        $country = $activeBiz->country;
         $businessInfo = [
             'id' => $activeBiz->id,
             'name' => $activeBiz->name,
@@ -63,6 +65,11 @@ class AuthController extends Controller
             'status' => $activeBiz->status,
             'package_level' => $activeBiz->package_level,
             'currency' => $activeBiz->currency,
+            'country_id' => $activeBiz->country_id,
+            'country_name' => $activeBiz->country_name ?: ($country?->name ?? null),
+            'country_iso' => $country?->iso ?: null,
+            'country_phone_code' => $country?->phone_code ?: null,
+            'time_zone' => $country?->time_zone ?: config('app.timezone', 'UTC'),
             'role_id' => $activeBiz->role_id,
             'role_title' => $activeBiz->role_title ?: ($roleInfo ? $roleInfo['title'] : null),
         ];
@@ -80,6 +87,7 @@ class AuthController extends Controller
             'name' => $b->name,
             'branch_name' => $b->branch_name,
             'schema_name' => $b->schema_name ?: 'public',
+            'currency' => $b->currency ?: 'GBP',
             'display_name' => $b->branch_name
                 ? "{$b->name} - {$b->branch_name}"
                 : $b->name,
@@ -187,6 +195,8 @@ class AuthController extends Controller
             }
         }
 
+        $user->recordLastLogin($request);
+
         // Generate Sanctum token scoped to the selected business if applicable
         $abilities = $selectedBiz ? ['business:' . $selectedBiz->id] : ['*'];
         $token = $user->createToken('vendor_auth_token', $abilities)->plainTextToken;
@@ -231,6 +241,9 @@ class AuthController extends Controller
     public function me(Request $request)
     {
         $user = $request->user();
+        if ($user && empty($user->last_login_at)) {
+            $user->recordLastLogin($request);
+        }
 
         if (!$user) {
             return response()->json([

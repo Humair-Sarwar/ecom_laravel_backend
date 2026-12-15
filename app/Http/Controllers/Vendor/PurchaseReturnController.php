@@ -22,11 +22,15 @@ class PurchaseReturnController extends Controller
      */
     public function index(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId();
 
-        $query = PurchaseReturn::where('business_id', $businessId)
-            ->where('is_deleted', false)
-            ->with(['supplier', 'items']);
+        $query = $this->scopeTenantBusiness(
+            PurchaseReturn::where('business_id', $businessId)
+                ->where('is_deleted', false)
+                ->with(['supplier', 'items']),
+            'purchase_returns',
+            $request
+        );
 
         if ($request->filled('supplier_id') && $request->input('supplier_id') !== 'all') {
             $query->where('supplier_id', $request->input('supplier_id'));
@@ -91,7 +95,7 @@ class PurchaseReturnController extends Controller
      */
     public function lookupReceipt(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId();
         $receiptNo = trim((string) $request->input('receipt_no', ''));
 
         if ($receiptNo === '') {
@@ -101,10 +105,14 @@ class PurchaseReturnController extends Controller
             ], 422);
         }
 
-        $order = PurchaseOrder::where('business_id', $businessId)
-            ->where('status', 'completed')
-            ->where('is_deleted', false)
-            ->where('order_no', $receiptNo)
+        $order = $this->scopeTenantBusiness(
+            PurchaseOrder::where('business_id', $businessId)
+                ->where('status', 'completed')
+                ->where('is_deleted', false)
+                ->where('order_no', $receiptNo),
+            'purchase_orders',
+            $request
+        )
             ->with(['supplier', 'items'])
             ->first();
 
@@ -152,7 +160,7 @@ class PurchaseReturnController extends Controller
      */
     public function store(Request $request)
     {
-        $businessId = auth()->id();
+        $businessId = $this->activeBusinessId();
         $user = auth()->user();
 
         $validator = Validator::make($request->all(), [
@@ -174,9 +182,13 @@ class PurchaseReturnController extends Controller
             ], 422);
         }
 
-        $order = PurchaseOrder::where('business_id', $businessId)
-            ->where('status', 'completed')
-            ->where('is_deleted', false)
+        $order = $this->scopeTenantBusiness(
+            PurchaseOrder::where('business_id', $businessId)
+                ->where('status', 'completed')
+                ->where('is_deleted', false),
+            'purchase_orders',
+            $request
+        )
             ->with(['supplier', 'items'])
             ->find($request->input('purchase_order_id'));
 
@@ -282,6 +294,7 @@ class PurchaseReturnController extends Controller
                 'created_by' => $businessId,
                 'created_by_name' => $creatorName,
             ]);
+            $this->assignTenantBusinessId($purchaseReturn, 'purchase_returns', $request);
 
             foreach ($preparedItems as $prep) {
                 /** @var PurchaseOrderItem $poItem */
@@ -303,11 +316,19 @@ class PurchaseReturnController extends Controller
 
                 // Decrement stock if item was received into stock
                 if (!empty($poItem->product_id) && (int) ($poItem->received_quantity ?? $poItem->quantity) > 0) {
-                    $prod = Product::where('business_id', $businessId)->find($poItem->product_id);
+                    $prod = $this->scopeTenantBusiness(
+                        Product::where('business_id', $businessId),
+                        'products',
+                        $request
+                    )->find($poItem->product_id);
                     if ($prod) {
                         $prod->update(['stock_quantity' => max(0, (int) $prod->stock_quantity - $qtyToReturn)]);
                     } else {
-                        $lab = LabItem::where('business_id', $businessId)->find($poItem->product_id);
+                        $lab = $this->scopeTenantBusiness(
+                            LabItem::where('business_id', $businessId),
+                            'lab_items',
+                            $request
+                        )->find($poItem->product_id);
                         if ($lab) {
                             $lab->update(['stock' => max(0, (int) $lab->stock - $qtyToReturn)]);
                         }
@@ -318,7 +339,7 @@ class PurchaseReturnController extends Controller
             // Reduce supplier payable balance by un-refunded remaining credit amount
             if ($remainingAmount > 0) {
                 $newBalance = max(0.00, (float) $supplier->balance - $remainingAmount);
-                SupplierLedger::create([
+                $returnLedger = SupplierLedger::create([
                     'business_id' => $businessId,
                     'supplier_id' => $supplier->id,
                     'reference_no' => $returnNo,
@@ -333,6 +354,7 @@ class PurchaseReturnController extends Controller
                     'created_by' => $businessId,
                     'created_by_name' => $creatorName,
                 ]);
+                $this->assignTenantBusinessId($returnLedger, 'supplier_ledgers', $request);
                 $supplier->update(['balance' => $newBalance]);
             }
 
@@ -359,11 +381,15 @@ class PurchaseReturnController extends Controller
     /**
      * Show a single Purchase Return Order receipt with payment logs.
      */
-    public function show($id)
+    public function show(Request $request, $id)
     {
-        $businessId = auth()->id();
-        $returnOrder = PurchaseReturn::where('business_id', $businessId)
-            ->where('is_deleted', false)
+        $businessId = $this->activeBusinessId();
+        $returnOrder = $this->scopeTenantBusiness(
+            PurchaseReturn::where('business_id', $businessId)
+                ->where('is_deleted', false),
+            'purchase_returns',
+            $request
+        )
             ->with(['supplier', 'items', 'purchaseOrder'])
             ->find($id);
 

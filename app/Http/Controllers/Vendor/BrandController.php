@@ -13,7 +13,8 @@ class BrandController extends Controller
     public function index(Request $request){
         $search = trim((string) $request->search);
         $perPage = max(1, (int) ($request->per_page ?? 10));
-        $query = Brand::where('business_id', auth()->user()->id)->where('is_deleted', false)->with('media');
+        $query = Brand::whereIn('business_id', $this->allowedBusinessIds($request))->where('is_deleted', false)->with('media');
+        $this->scopeTenantBusiness($query, 'brands', $request);
         if ($search !== '') {
             $query->where(function ($q) use ($search) {
                 $q->where('title', 'ilike', "%{$search}%")
@@ -46,9 +47,10 @@ class BrandController extends Controller
             'required',
             'string',
             Rule::unique('brands', 'title')
-    ->where(function ($query) {
-        return $query->where('is_deleted', 0)
-                     ->where('business_id', auth()->user()->id);
+    ->where(function ($query) use ($request) {
+        $query->where('is_deleted', 0)
+              ->whereIn('business_id', $this->allowedBusinessIds($request));
+        return $this->scopeTenantBusiness($query, 'brands', $request);
     })
         ],
             'sort_order' => 'required|integer',
@@ -68,9 +70,10 @@ class BrandController extends Controller
             'slug' => $request->title,
             'sort_order' => $request->sort_order,
             'image_id' => $request->image_id,
-            'business_id' => auth()->user()->id,
+            'business_id' => $this->activeBusinessId($request),
             'status' => $request->boolean('status')
         ]);
+        $this->assignTenantBusinessId($brand, 'brands', $request);
         $brand->load('media');
         return response()->json([
             'status' => true,
@@ -104,9 +107,10 @@ class BrandController extends Controller
             'string',
             Rule::unique('brands', 'title')
                 ->ignore($id)
-                ->where(function ($query) {
+                ->where(function ($query) use ($request) {
                     $query->where('is_deleted', 0)
-                          ->where('business_id', auth()->user()->business_id);
+                          ->whereIn('business_id', $this->allowedBusinessIds($request));
+                    return $this->scopeTenantBusiness($query, 'brands', $request);
                 }),
         ],
             'sort_order' => 'required|integer',
@@ -135,7 +139,7 @@ class BrandController extends Controller
             'sort_order' => $request->sort_order,
             'image_id' => $request->image_id,
             'status' => $request->boolean('status'),
-            'business_id' => auth()->user()->id
+            'business_id' => $this->activeBusinessId($request)
         ]);
 
         $brand->refresh();
@@ -174,7 +178,7 @@ class BrandController extends Controller
         }
 
 
-        $deleted = Brand::whereIn('id', $brands)->where('business_id', auth()->user()->id)->update(['is_deleted' => true]);
+        $deleted = Brand::whereIn('id', $brands)->whereIn('business_id', $this->allowedBusinessIds($request))->update(['is_deleted' => true]);
 
         return response()->json([
             'status' => true,
@@ -187,7 +191,8 @@ class BrandController extends Controller
     // Brands selection in panel
     public function brands(Request $request){
         $search = trim((string) $request->search);
-        $query = Brand::where('business_id', auth()->user()->id)->where('is_deleted', false)->where('status', true)->with('media');
+        $query = Brand::whereIn('business_id', $this->allowedBusinessIds($request))->where('is_deleted', false)->where('status', true)->with('media');
+        $this->scopeTenantBusiness($query, 'brands', $request);
         if ($search !== '') {
             $query->where(function ($q) use ($search) {
                 $q->where('title', 'ilike', "%{$search}%")
@@ -204,7 +209,7 @@ class BrandController extends Controller
 
 
     public function brandStatusUpdate(Request $request){
-        Brand::where('business_id', auth()->user()->id)->where('id', $request->id)->update(['status' => $request->status]);
+        Brand::whereIn('business_id', $this->allowedBusinessIds($request))->where('id', $request->id)->update(['status' => $request->status]);
         return response()->json([
             'status' => true,
             'message' => 'Status updated!'

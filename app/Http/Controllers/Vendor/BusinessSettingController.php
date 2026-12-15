@@ -47,6 +47,8 @@ class BusinessSettingController extends Controller
 
     private function formatBusinessGeneral(Business $biz): array
     {
+        $biz->loadMissing('country');
+        $country = $biz->country;
         $logoPath = $biz->logo_image ? ltrim((string) $biz->logo_image, '/') : null;
         $coverPath = $biz->cover_image ? ltrim((string) $biz->cover_image, '/') : null;
 
@@ -56,9 +58,9 @@ class BusinessSettingController extends Controller
             'branch_name' => $biz->branch_name ?? '',
             'business_type' => $biz->business_type ?? '',
             'email' => $biz->email ?? '',
-            'mobile_country_code' => $biz->mobile_country_code ?: '+44',
+            'mobile_country_code' => $biz->mobile_country_code ?: ($country?->phone_code ? '+' . ltrim((string) $country->phone_code, '+') : '+44'),
             'mobile_no' => $biz->mobile_no ?? '',
-            'whatsapp_country_code' => $biz->whatsapp_country_code ?: '+44',
+            'whatsapp_country_code' => $biz->whatsapp_country_code ?: ($country?->phone_code ? '+' . ltrim((string) $country->phone_code, '+') : '+44'),
             'whatsapp_no' => $biz->whatsapp_no ?? '',
             'services' => is_array($biz->services) ? $biz->services : [],
             'address' => $biz->address ?? '',
@@ -66,7 +68,10 @@ class BusinessSettingController extends Controller
             'state_region' => $biz->state_region ?? '',
             'post_code' => $biz->post_code ?? '',
             'country_id' => $biz->country_id,
-            'country_name' => $biz->country_name ?? '',
+            'country_name' => $biz->country_name ?? ($country?->name ?? ''),
+            'country_iso' => $country?->iso ?: null,
+            'country_phone_code' => $country?->phone_code ?: null,
+            'time_zone' => $country?->time_zone ?: config('app.timezone', 'UTC'),
             'currency' => $biz->currency ?: 'GBP',
             'latitude' => $biz->latitude ?? '0',
             'longitude' => $biz->longitude ?? '0',

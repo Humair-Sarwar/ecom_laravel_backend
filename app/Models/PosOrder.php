@@ -36,6 +36,7 @@ class PosOrder extends Model
         'bank_paid',
         'change_amount',
         'notes',
+        'documents',
         'created_by',
         'created_by_name',
         'served_by',
@@ -58,10 +59,16 @@ class PosOrder extends Model
         'change_amount' => 'float',
         'completed_at' => 'datetime',
         'is_deleted' => 'boolean',
+        'documents' => 'array',
     ];
 
     public function items()
     {
         return $this->hasMany(PosOrderItem::class, 'pos_order_id')->orderBy('created_at', 'asc');
+    }
+
+    public function customer()
+    {
+        return $this->belongsTo(PosCustomer::class, 'customer_id');
     }
 }

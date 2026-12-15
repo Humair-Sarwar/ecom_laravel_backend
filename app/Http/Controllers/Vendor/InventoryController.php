@@ -16,7 +16,7 @@ class InventoryController extends Controller
      */
     public function labItems(Request $request)
     {
-        $userId = auth()->id();
+        $userId = $this->activeBusinessId();
         $perPage = max(1, (int) $request->input('per_page', 15));
         $page = max(1, (int) $request->input('page', 1));
         $search = trim($request->input('search', ''));
@@ -26,9 +26,13 @@ class InventoryController extends Controller
         $brandId = $request->input('brand_id', 'all');
         $categoryId = $request->input('category_id', 'all');
 
-        $query = LabItem::with(['category', 'brand'])
-            ->where('business_id', $userId)
-            ->where('is_deleted', false);
+        $query = $this->scopeTenantBusiness(
+            LabItem::with(['category', 'brand'])
+                ->where('business_id', $userId)
+                ->where('is_deleted', false),
+            'lab_items',
+            $request
+        );
 
         // Search by name or barcode
         if (!empty($search)) {
@@ -122,13 +126,17 @@ class InventoryController extends Controller
             ], 422);
         }
 
-        $userId = auth()->id();
+        $userId = $this->activeBusinessId();
 
         // Generate a random 5-6 digit unique barcode if empty
         $barcode = trim($request->input('barcode', ''));
         if (empty($barcode)) {
             $barcode = (string) rand(100000, 999999);
-            while (LabItem::where('business_id', $userId)->where('barcode', $barcode)->where('is_deleted', false)->exists()) {
+            while ($this->scopeTenantBusiness(
+                LabItem::where('business_id', $userId)->where('barcode', $barcode)->where('is_deleted', false),
+                'lab_items',
+                $request
+            )->exists()) {
                 $barcode = (string) rand(100000, 999999);
             }
         }
@@ -152,6 +160,7 @@ class InventoryController extends Controller
             'is_active' => true,
             'is_deleted' => false,
         ]);
+        $this->assignTenantBusinessId($labItem, 'lab_items', $request);
 
         return response()->json([
             'status' => true,
@@ -163,13 +172,16 @@ class InventoryController extends Controller
     /**
      * Show single Lab Item.
      */
-    public function showLabItem($id)
+    public function showLabItem(Request $request, $id)
     {
-        $userId = auth()->id();
-        $item = LabItem::with(['category', 'brand'])
-            ->where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->find($id);
+        $userId = $this->activeBusinessId();
+        $item = $this->scopeTenantBusiness(
+            LabItem::with(['category', 'brand'])
+                ->where('business_id', $userId)
+                ->where('is_deleted', false),
+            'lab_items',
+            $request
+        )->find($id);
 
         if (!$item) {
             return response()->json([
@@ -191,10 +203,13 @@ class InventoryController extends Controller
      */
     public function updateLabItem(Request $request, $id)
     {
-        $userId = auth()->id();
-        $item = LabItem::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->find($id);
+        $userId = $this->activeBusinessId();
+        $item = $this->scopeTenantBusiness(
+            LabItem::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'lab_items',
+            $request
+        )->find($id);
 
         if (!$item) {
             return response()->json([
@@ -277,12 +292,15 @@ class InventoryController extends Controller
     /**
      * Soft delete Lab Item.
      */
-    public function deleteLabItem($id)
+    public function deleteLabItem(Request $request, $id)
     {
-        $userId = auth()->id();
-        $item = LabItem::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->find($id);
+        $userId = $this->activeBusinessId();
+        $item = $this->scopeTenantBusiness(
+            LabItem::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'lab_items',
+            $request
+        )->find($id);
 
         if (!$item) {
             return response()->json([
@@ -312,10 +330,13 @@ class InventoryController extends Controller
      */
     public function adjustStock(Request $request, $id)
     {
-        $userId = auth()->id();
-        $item = LabItem::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->find($id);
+        $userId = $this->activeBusinessId();
+        $item = $this->scopeTenantBusiness(
+            LabItem::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'lab_items',
+            $request
+        )->find($id);
 
         if (!$item) {
             return response()->json([
@@ -366,7 +387,7 @@ class InventoryController extends Controller
      */
     public function batchUpdateCategory(Request $request)
     {
-        $userId = auth()->id();
+        $userId = $this->activeBusinessId();
         $validator = Validator::make($request->all(), [
             'ids' => 'required|array|min:1',
             'category_id' => 'required|exists:categories,id',
@@ -380,13 +401,16 @@ class InventoryController extends Controller
             ], 422);
         }
 
-        $updated = LabItem::where('business_id', $userId)
-            ->whereIn('id', $request->ids)
-            ->where('is_deleted', false)
-            ->update([
-                'category_id' => $request->category_id,
-                'updated_at' => now(),
-            ]);
+        $updated = $this->scopeTenantBusiness(
+            LabItem::where('business_id', $userId)
+                ->whereIn('id', $request->ids)
+                ->where('is_deleted', false),
+            'lab_items',
+            $request
+        )->update([
+            'category_id' => $request->category_id,
+            'updated_at' => now(),
+        ]);
 
         return response()->json([
             'status' => true,
@@ -400,7 +424,7 @@ class InventoryController extends Controller
      */
     public function labItemUsages(Request $request)
     {
-        $userId = auth()->id();
+        $userId = $this->activeBusinessId();
         $perPage = max(1, (int) $request->input('per_page', 15));
         $page = max(1, (int) $request->input('page', 1));
         $search = trim($request->input('search', ''));
@@ -409,8 +433,12 @@ class InventoryController extends Controller
         $orderFrom = $request->input('order_from', 'all');
         $categoryId = $request->input('category_id', 'all');
 
-        $query = LabItemUsage::with(['labItem.category'])
-            ->where('business_id', $userId);
+        $query = $this->scopeTenantBusiness(
+            LabItemUsage::with(['labItem.category'])
+                ->where('business_id', $userId),
+            'lab_item_usages',
+            $request
+        );
 
         if (!empty($dateFrom)) {
             $query->whereDate('created_at', '>=', $dateFrom);
@@ -468,7 +496,7 @@ class InventoryController extends Controller
      */
     public function createLabItemUsage(Request $request)
     {
-        $userId = auth()->id();
+        $userId = $this->activeBusinessId();
         $validator = Validator::make($request->all(), [
             'lab_item_id' => 'required|exists:lab_items,id',
             'quantity' => 'required|integer|min:1',
@@ -486,9 +514,12 @@ class InventoryController extends Controller
             ], 422);
         }
 
-        $labItem = LabItem::where('business_id', $userId)
-            ->where('is_deleted', false)
-            ->find($request->lab_item_id);
+        $labItem = $this->scopeTenantBusiness(
+            LabItem::where('business_id', $userId)
+                ->where('is_deleted', false),
+            'lab_items',
+            $request
+        )->find($request->lab_item_id);
 
         if (!$labItem) {
             return response()->json([
@@ -518,6 +549,7 @@ class InventoryController extends Controller
             'created_by_name' => $userName,
             'notes' => $request->notes,
         ]);
+        $this->assignTenantBusinessId($usage, 'lab_item_usages', $request);
 
         return response()->json([
             'status' => true,

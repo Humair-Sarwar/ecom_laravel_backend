@@ -45,6 +45,8 @@ class AuthController extends Controller
             ], 403);
         }
 
+        $user->recordLastLogin($request);
+
         // Generate Sanctum token
         $token = $user->createToken('systemuser_auth_token')->plainTextToken;
 

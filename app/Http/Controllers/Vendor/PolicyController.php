@@ -13,7 +13,7 @@ class PolicyController extends Controller
     public function warrantyPolicies(Request $request){
         $search = $request->search;
         $perPage = $request->per_page ?? 10;
-        $query = Policy::where('business_id', auth()->user()->id)->where('is_deleted', false)->where('type', 1);
+        $query = Policy::whereIn('business_id', $this->allowedBusinessIds())->where('is_deleted', false)->where('type', 1);
         if($search){
             $query->where('title', 'like', "%{$search}%");
         }
@@ -57,7 +57,7 @@ class PolicyController extends Controller
             'description' => $request->description,
             
             'type' => 1,
-            'business_id' => auth()->user()->id,
+            'business_id' => $this->activeBusinessId(),
             'approved' => 1
         ]);
         return response()->json([
@@ -88,7 +88,7 @@ class PolicyController extends Controller
             'description' => $request->description,
             
             'type' => 1,
-            'business_id' => auth()->user()->id,
+            'business_id' => $this->activeBusinessId(),
             'approved' => 1
         ]);
         return response()->json([
@@ -119,7 +119,7 @@ class PolicyController extends Controller
     public function returnPolicies(Request $request){
         $search = $request->search;
         $perPage = $request->per_page ?? 10;
-        $query = Policy::where('business_id', auth()->user()->id)->where('is_deleted', false)->where('type', 2);
+        $query = Policy::whereIn('business_id', $this->allowedBusinessIds())->where('is_deleted', false)->where('type', 2);
         if($search){
             $query->where('title', 'like', "%{$search}%");
         }
@@ -163,7 +163,7 @@ class PolicyController extends Controller
             'description' => $request->description,
             
             'type' => 2,
-            'business_id' => auth()->user()->id,
+            'business_id' => $this->activeBusinessId(),
             'approved' => 1
         ]);
         return response()->json([
@@ -194,7 +194,7 @@ class PolicyController extends Controller
             'description' => $request->description,
             
             'type' => 2,
-            'business_id' => auth()->user()->id,
+            'business_id' => $this->activeBusinessId(),
             'approved' => 1
         ]);
         return response()->json([
@@ -227,7 +227,7 @@ class PolicyController extends Controller
     // Warranty selection in panel
     public function WarrantySelection(Request $request){
         $search = $request->search;
-        $query = Policy::where('business_id', auth()->user()->id)->where('is_deleted', false)->where('approved', 1)->where('type', 1);
+        $query = Policy::whereIn('business_id', $this->allowedBusinessIds())->where('is_deleted', false)->where('approved', 1)->where('type', 1);
         if($search){
             $query->where('title', 'like', "%{$search}%");
         }
@@ -242,7 +242,7 @@ class PolicyController extends Controller
     // Return selection in panel
     public function ReturnSelection(Request $request){
         $search = $request->search;
-        $query = Policy::where('business_id', auth()->user()->id)->where('is_deleted', false)->where('status', true)->where('type', 2);
+        $query = Policy::whereIn('business_id', $this->allowedBusinessIds())->where('is_deleted', false)->where('status', true)->where('type', 2);
         if($search){
             $query->where('title', 'like', "%{$search}%");
         }

@@ -14,6 +14,30 @@ use Illuminate\Support\Facades\Validator;
 
 class PosCartController extends Controller
 {
+    private function resolveUserName($user, ?Business $business = null): string
+    {
+        if ($user) {
+            $full = trim((string) ($user->name ?? ''));
+            if ($full !== '') {
+                return $full;
+            }
+            $firstLast = trim(trim((string) ($user->first_name ?? '')) . ' ' . trim((string) ($user->last_name ?? '')));
+            if ($firstLast !== '') {
+                return $firstLast;
+            }
+            if (!empty($user->username)) {
+                return (string) $user->username;
+            }
+            if (!empty($user->email)) {
+                return (string) $user->email;
+            }
+        }
+        if ($business && !empty($business->name)) {
+            return (string) $business->name;
+        }
+        return 'Staff';
+    }
+
     private function resolveActiveBusiness(Request $request): ?Business
     {
         $activeBiz = $request->attributes->get('current_business');
@@ -48,19 +72,60 @@ class PosCartController extends Controller
         return $prefix . '-' . str_pad((string) $count, 2, '0', STR_PAD_LEFT);
     }
 
+    private function getLastEndOfDayClosingAt(int $businessId): ?string
+    {
+        if (!\Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')) {
+            return null;
+        }
+        $last = DB::table('pos_end_of_day_closings')
+            ->where('business_id', (string) $businessId)
+            ->orderByDesc('created_at')
+            ->value('created_at');
+        return $last ? (string) $last : null;
+    }
+
     private function getProcessCounts(int $businessId): array
     {
-        $rows = PosOrder::where('business_id', $businessId)
+        $this->ensureOrderOriginStatusColumn();
+
+        $pendingCount = PosOrder::where('business_id', $businessId)
             ->where('is_deleted', false)
-            ->whereIn('status', ['cart', 'pending', 'in_progress', 'completed'])
-            ->select('status', DB::raw('COUNT(*) as total'))
-            ->groupBy('status')
-            ->pluck('total', 'status');
+            ->where(function ($q) {
+                $q->where('status', 'pending')
+                    ->orWhere(function ($cq) {
+                        $cq->where('status', 'cart')
+                            ->where(function ($oq) {
+                                $oq->whereNull('origin_status')
+                                    ->orWhere('origin_status', '!=', 'in_progress');
+                            });
+                    });
+            })
+            ->count();
+
+        $inProgressCount = PosOrder::where('business_id', $businessId)
+            ->where('is_deleted', false)
+            ->where(function ($q) {
+                $q->where('status', 'in_progress')
+                    ->orWhere(function ($cq) {
+                        $cq->where('status', 'cart')
+                            ->where('origin_status', 'in_progress');
+                    });
+            })
+            ->count();
+
+        $completedQuery = PosOrder::where('business_id', $businessId)
+            ->where('is_deleted', false)
+            ->where('status', 'completed');
+
+        $lastClosingAt = $this->getLastEndOfDayClosingAt($businessId);
+        if ($lastClosingAt) {
+            $completedQuery->whereRaw('COALESCE(completed_at, updated_at, created_at) > ?', [$lastClosingAt]);
+        }
 
         return [
-            'pending' => (int) (($rows['pending'] ?? 0) + ($rows['cart'] ?? 0)),
-            'in_progress' => (int) ($rows['in_progress'] ?? 0),
-            'completed' => (int) ($rows['completed'] ?? 0),
+            'pending' => (int) $pendingCount,
+            'in_progress' => (int) $inProgressCount,
+            'completed' => (int) $completedQuery->count(),
         ];
     }
 
@@ -161,6 +226,86 @@ class PosCartController extends Controller
 
     private function cartPayload(Business $business, ?PosOrder $cart): array
     {
+        if ($cart) {
+            if (!$cart->relationLoaded('items')) {
+                $cart->load('items');
+            }
+            $productIds = $cart->items
+                ->map(fn ($it) => $it->variation_id ?: $it->product_id)
+                ->filter()
+                ->unique()
+                ->values()
+                ->all();
+
+            if (!empty($productIds)) {
+                $poRowsByProduct = DB::table('purchase_order_items')
+                    ->join('purchase_orders', 'purchase_orders.id', '=', 'purchase_order_items.purchase_order_id')
+                    ->where('purchase_orders.is_deleted', false)
+                    ->whereIn('purchase_order_items.product_id', $productIds)
+                    ->orderByDesc('purchase_order_items.created_at')
+                    ->get([
+                        'purchase_order_items.product_id',
+                        'purchase_order_items.product_name',
+                        'purchase_order_items.pack_price',
+                        'purchase_order_items.unit_cost',
+                        'purchase_order_items.quantity',
+                        'purchase_order_items.received_quantity',
+                        'purchase_order_items.received_at',
+                        'purchase_orders.status as po_status',
+                    ])
+                    ->groupBy(fn ($r) => (string) $r->product_id);
+
+                $productsById = Product::whereIn('id', $productIds)
+                    ->get(['id', 'stock_quantity'])
+                    ->keyBy(fn ($p) => (string) $p->id);
+
+                foreach ($cart->items as $it) {
+                    $pid = (string) ($it->variation_id ?: $it->product_id);
+                    $poRows = $poRowsByProduct->get($pid, collect());
+                    if ($poRows->isNotEmpty()) {
+                        $grouped = [];
+                        foreach ($poRows as $r) {
+                            $title = $r->product_name ?: $it->product_name;
+                            $pack = round((float) ($r->pack_price ?? $r->unit_cost ?? 0), 2);
+                            $isCompletedPo = ($r->received_at !== null || ($r->po_status ?? '') === 'completed');
+                            $qty = $isCompletedPo
+                                ? max(0, (int) ($r->received_quantity ?? 0))
+                                : (($r->received_quantity !== null && (int) $r->received_quantity > 0)
+                                    ? (int) $r->received_quantity
+                                    : (int) ($r->quantity ?? 0));
+                            if ($qty <= 0) {
+                                continue;
+                            }
+                            $key = $title . '||' . number_format($pack, 2, '.', '');
+                            if (!isset($grouped[$key])) {
+                                $grouped[$key] = [
+                                    'title' => $title,
+                                    'pack_price' => $pack,
+                                    'quantity' => 0,
+                                ];
+                            }
+                            $grouped[$key]['quantity'] += $qty;
+                        }
+                        usort($grouped, fn ($a, $b) => $b['pack_price'] <=> $a['pack_price']);
+                        $invItems = array_values($grouped);
+                    } else {
+                        $prod = $productsById->get($pid);
+                        $invItems = [[
+                            'title' => $it->product_name,
+                            'pack_price' => 0.0,
+                            'quantity' => (int) ($prod->stock_quantity ?? 0),
+                        ]];
+                    }
+                    $it->setAttribute('inventory_items', $invItems);
+                }
+            }
+            if ($cart->customer_id) {
+                $custObj = \App\Models\PosCustomer::find($cart->customer_id);
+                $cart->setAttribute('customer_email', $custObj?->email);
+                $cart->setAttribute('customer', $custObj);
+            }
+        }
+
         return [
             'cart' => $cart,
             'counts' => $this->getProcessCounts($business->id),
@@ -219,7 +364,7 @@ class PosCartController extends Controller
                 'status' => 'cart',
                 'transaction_type' => $request->input('transaction_type', 'sale'),
                 'created_by' => $user?->id,
-                'created_by_name' => $user?->name ?? 'Staff',
+                'created_by_name' => $this->resolveUserName($user, $business),
             ]);
             $cart = $cart->fresh(['items']);
         }
@@ -317,7 +462,7 @@ class PosCartController extends Controller
                     'status' => 'cart',
                     'transaction_type' => $txType,
                     'created_by' => $user?->id,
-                    'created_by_name' => $user?->name ?? 'Staff',
+                    'created_by_name' => $this->resolveUserName($user, $business),
                 ]);
             }
 
@@ -575,13 +720,34 @@ class PosCartController extends Controller
             return response()->json(['status' => false, 'message' => 'Please add at least one item to cart first.'], 422);
         }
 
+        $this->ensureOrderOriginStatusColumn();
         $targetStatus = $request->input('status');
         $cart->status = $targetStatus;
-        if ($request->filled('notes')) {
-            $cart->notes = $request->input('notes');
+        $cart->origin_status = $targetStatus;
+        if ($request->has('process_stage_id')) {
+            $cart->process_stage_id = $request->input('process_stage_id') ?: null;
+        }
+        if ($request->has('process_stage_name')) {
+            $cart->process_stage_name = $request->input('process_stage_name') ?: null;
+        }
+        if ($request->has('order_type_id')) {
+            $cart->order_type_id = $request->input('order_type_id') ?: null;
+        }
+        if ($request->has('order_type_name')) {
+            $cart->order_type_name = $request->input('order_type_name') ?: null;
+        }
+        if ($request->has('notes')) {
+            $cart->notes = $request->input('notes') ?: null;
         }
         if ($targetStatus === 'completed') {
+            if ($cart->balance_amount > 0 && empty($cart->customer_id) && empty($cart->customer_name)) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Please Add customer details to complete order on credit!',
+                ], 422);
+            }
             $cart->completed_at = now();
+            $this->deductPurchaseOrderStock($cart);
         }
         $cart->save();
 
@@ -604,6 +770,21 @@ class PosCartController extends Controller
         $customerName = trim((string) $request->query('customer_name', ''));
         $createdByName = trim((string) $request->query('created_by_name', ''));
         $servedByName = trim((string) $request->query('served_by_name', ''));
+        $customerNames = array_values(array_filter(array_map(fn ($v) => trim((string) $v), (array) $request->query('customer_names', [])), fn ($v) => $v !== ''));
+        $createdByNames = array_values(array_filter(array_map(fn ($v) => trim((string) $v), (array) $request->query('created_by_names', [])), fn ($v) => $v !== ''));
+        $servedByNames = array_values(array_filter(array_map(fn ($v) => trim((string) $v), (array) $request->query('served_by_names', [])), fn ($v) => $v !== ''));
+        if ($customerName !== '' && !in_array($customerName, $customerNames, true)) {
+            $customerNames[] = $customerName;
+        }
+        if ($createdByName !== '' && !in_array($createdByName, $createdByNames, true)) {
+            $createdByNames[] = $createdByName;
+        }
+        if ($servedByName !== '' && !in_array($servedByName, $servedByNames, true)) {
+            $servedByNames[] = $servedByName;
+        }
+        $processStageId = trim((string) $request->query('process_stage_id', ''));
+        $orderTypeId = trim((string) $request->query('order_type_id', ''));
+        $orderTypeIdsRaw = trim((string) $request->query('order_type_ids', ''));
         $page = max(1, (int) $request->query('page', 1));
         $perPage = min(100, max(5, (int) $request->query('per_page', 10)));
 
@@ -611,21 +792,60 @@ class PosCartController extends Controller
             ->where('business_id', $business->id)
             ->where('is_deleted', false);
 
+        $includeClosed = filter_var($request->query('include_closed', false), FILTER_VALIDATE_BOOLEAN);
+
+        $this->ensureOrderOriginStatusColumn();
         if ($status === 'pending') {
-            $baseQuery->whereIn('status', ['pending', 'cart']);
-        } elseif ($status && in_array($status, ['in_progress', 'completed'], true)) {
-            $baseQuery->where('status', $status);
+            $baseQuery->where(function ($q) {
+                $q->where('status', 'pending')
+                    ->orWhere(function ($cq) {
+                        $cq->where('status', 'cart')
+                            ->where(function ($oq) {
+                                $oq->whereNull('origin_status')
+                                    ->orWhere('origin_status', '!=', 'in_progress');
+                            });
+                    });
+            });
+        } elseif ($status === 'in_progress') {
+            $baseQuery->where(function ($q) {
+                $q->where('status', 'in_progress')
+                    ->orWhere(function ($cq) {
+                        $cq->where('status', 'cart')
+                            ->where('origin_status', 'in_progress');
+                    });
+            });
+        } elseif ($status === 'completed') {
+            $baseQuery->where('status', 'completed');
+            if (!$includeClosed) {
+                $lastClosingAt = $this->getLastEndOfDayClosingAt((int) $business->id);
+                if ($lastClosingAt) {
+                    $baseQuery->whereRaw('COALESCE(completed_at, updated_at, created_at) > ?', [$lastClosingAt]);
+                }
+            }
         } else {
             $baseQuery->whereIn('status', ['cart', 'pending', 'in_progress', 'completed']);
         }
 
+        $bizName = $business->name ?? 'Store';
+        $orderCustomers = (clone $baseQuery)
+            ->whereNotNull('customer_name')
+            ->where('customer_name', '!=', '')
+            ->distinct()
+            ->pluck('customer_name');
+        $posCustomers = \Illuminate\Support\Facades\Schema::hasTable('pos_customers')
+            ? \App\Models\PosCustomer::where('business_id', $business->id)
+                ->where('is_deleted', false)
+                ->whereNotNull('full_name')
+                ->where('full_name', '!=', '')
+                ->pluck('full_name')
+            : collect();
         $filterOptions = [
-            'customers' => (clone $baseQuery)->whereNotNull('customer_name')->where('customer_name', '!=', '')->distinct()->orderBy('customer_name')->pluck('customer_name')->values(),
-            'creators' => (clone $baseQuery)->whereNotNull('created_by_name')->where('created_by_name', '!=', '')->distinct()->orderBy('created_by_name')->pluck('created_by_name')->values(),
-            'servers' => (clone $baseQuery)->whereNotNull('served_by_name')->where('served_by_name', '!=', '')->distinct()->orderBy('served_by_name')->pluck('served_by_name')->values(),
+            'customers' => $orderCustomers->merge($posCustomers)->map(fn ($v) => trim((string) $v))->filter()->unique()->sort()->values(),
+            'creators' => (clone $baseQuery)->whereNotNull('created_by_name')->where('created_by_name', '!=', '')->distinct()->pluck('created_by_name')->map(fn ($v) => $v === 'Staff' ? $bizName : $v)->unique()->sort()->values(),
+            'servers' => (clone $baseQuery)->whereNotNull('served_by_name')->where('served_by_name', '!=', '')->distinct()->pluck('served_by_name')->map(fn ($v) => $v === 'Staff' ? $bizName : $v)->unique()->sort()->values(),
         ];
 
-        $query = (clone $baseQuery)->with('items');
+        $query = (clone $baseQuery)->with(['items', 'customer']);
 
         if ($search !== '') {
             $query->where(function ($q) use ($search) {
@@ -634,14 +854,39 @@ class PosCartController extends Controller
                   ->orWhere('customer_phone', 'ilike', "%{$search}%");
             });
         }
-        if ($customerName !== '') {
-            $query->where('customer_name', $customerName);
+        if (!empty($customerNames)) {
+            $query->whereIn('customer_name', $customerNames);
         }
-        if ($createdByName !== '') {
-            $query->where('created_by_name', $createdByName);
+        if (!empty($createdByNames)) {
+            $includesBiz = in_array($bizName, $createdByNames, true);
+            $query->where(function ($q) use ($createdByNames, $includesBiz) {
+                $q->whereIn('created_by_name', $createdByNames);
+                if ($includesBiz) {
+                    $q->orWhere('created_by_name', 'Staff')
+                      ->orWhereNull('created_by_name')
+                      ->orWhere('created_by_name', '');
+                }
+            });
         }
-        if ($servedByName !== '') {
-            $query->where('served_by_name', $servedByName);
+        if (!empty($servedByNames)) {
+            $includesBiz = in_array($bizName, $servedByNames, true);
+            $query->where(function ($q) use ($servedByNames, $includesBiz) {
+                $q->whereIn('served_by_name', $servedByNames);
+                if ($includesBiz) {
+                    $q->orWhere('served_by_name', 'Staff');
+                }
+            });
+        }
+        if ($processStageId !== '') {
+            $query->where('process_stage_id', $processStageId);
+        }
+        if ($orderTypeId !== '') {
+            $query->where('order_type_id', $orderTypeId);
+        } elseif ($orderTypeIdsRaw !== '') {
+            $ids = array_values(array_filter(array_map('trim', explode(',', $orderTypeIdsRaw)), fn ($v) => $v !== ''));
+            if (!empty($ids)) {
+                $query->whereIn('order_type_id', $ids);
+            }
         }
 
         $summaryRow = (clone $query)->selectRaw('
@@ -654,12 +899,104 @@ class PosCartController extends Controller
             COALESCE(SUM(discount_amount + COALESCE(order_discount_amount, 0)), 0) as discount
         ')->first();
 
+        $lastClosingAt = \Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')
+            ? DB::table('pos_end_of_day_closings')
+                ->where('business_id', $business->id)
+                ->max('created_at')
+            : null;
+        $lastClosingTs = $lastClosingAt ? strtotime((string) $lastClosingAt) : null;
+
         $paginator = $query->orderBy('updated_at', 'desc')->paginate($perPage, ['*'], 'page', $page);
+        $customerBalanceSnapshots = [];
+        $hasLedgerTable = \Illuminate\Support\Facades\Schema::hasTable('pos_customer_ledger_entries');
+
+        $orders = $paginator->getCollection()->map(function ($o) use ($bizName, $lastClosingTs, $business, $hasLedgerTable, &$customerBalanceSnapshots) {
+            if (empty($o->created_by_name) || $o->created_by_name === 'Staff') {
+                $o->created_by_name = $bizName;
+            }
+            if ($o->served_by_name === 'Staff') {
+                $o->served_by_name = $bizName;
+            }
+            $orderRefTime = $o->completed_at ?: $o->updated_at ?: $o->created_at;
+            $o->is_closing_submitted = (bool) (
+                $lastClosingTs &&
+                $orderRefTime &&
+                strtotime((string) $orderRefTime) <= $lastClosingTs
+            );
+
+            if ($o->status === 'completed' && $o->customer && $o->customer->manage_balance) {
+                $cid = (string) $o->customer->id;
+                if (!isset($customerBalanceSnapshots[$cid])) {
+                    $custOrders = PosOrder::where('business_id', $business->id)
+                        ->where('is_deleted', false)
+                        ->where('status', 'completed')
+                        ->where('customer_id', $cid)
+                        ->get(['id', 'total_amount', 'paid_amount', 'completed_at', 'updated_at', 'created_at']);
+
+                    $timeline = [];
+                    foreach ($custOrders as $co) {
+                        $t = (string) ($co->completed_at ?: $co->updated_at ?: $co->created_at);
+                        $timeline[] = [
+                            'kind' => 'order',
+                            'order_id' => (string) $co->id,
+                            'delta' => round((float) ($co->total_amount ?? 0) - (float) ($co->paid_amount ?? 0), 2),
+                            'ts' => strtotime($t) ?: 0,
+                            'seq' => 0,
+                        ];
+                    }
+
+                    if ($hasLedgerTable) {
+                        $manualRows = DB::table('pos_customer_ledger_entries')
+                            ->where('business_id', $business->id)
+                            ->where('customer_id', $cid)
+                            ->where('is_deleted', false)
+                            ->orderBy('created_at', 'asc')
+                            ->get(['entry_type', 'amount', 'transaction_date', 'created_at']);
+
+                        foreach ($manualRows as $idx => $mr) {
+                            $ca = (string) ($mr->created_at ?: now()->toDateTimeString());
+                            $cd = date('Y-m-d', strtotime($ca) ?: time());
+                            $td = !empty($mr->transaction_date) ? (string) $mr->transaction_date : $cd;
+                            $tsStr = $td === $cd ? $ca : ($td . ' ' . date('H:i:s', strtotime($ca) ?: time()));
+                            $amt = round((float) ($mr->amount ?? 0), 2);
+                            $timeline[] = [
+                                'kind' => 'manual',
+                                'order_id' => null,
+                                'delta' => $mr->entry_type === 'balance' ? $amt : -$amt,
+                                'ts' => strtotime($tsStr) ?: 0,
+                                'seq' => 10 + $idx,
+                            ];
+                        }
+                    }
+
+                    usort($timeline, fn ($a, $b) => $a['ts'] === $b['ts'] ? ($a['seq'] <=> $b['seq']) : ($a['ts'] <=> $b['ts']));
+
+                    $run = 0.0;
+                    $map = [];
+                    foreach ($timeline as $ev) {
+                        $prev = $run;
+                        $run = round($run + $ev['delta'], 2);
+                        if ($ev['kind'] === 'order' && $ev['order_id']) {
+                            $map[$ev['order_id']] = ['prev' => $prev, 'new' => $run];
+                        }
+                    }
+                    $customerBalanceSnapshots[$cid] = $map;
+                }
+
+                $snap = $customerBalanceSnapshots[$cid][(string) $o->id] ?? null;
+                if ($snap) {
+                    $o->setAttribute('previous_balance', $snap['prev']);
+                    $o->setAttribute('new_balance', $snap['new']);
+                }
+            }
+
+            return $o;
+        })->values();
 
         return response()->json([
             'status' => true,
             'data' => [
-                'orders' => $paginator->items(),
+                'orders' => $orders,
                 'pagination' => [
                     'total' => $paginator->total(),
                     'per_page' => $paginator->perPage(),
@@ -683,8 +1020,35 @@ class PosCartController extends Controller
         ]);
     }
 
+    private function ensureOrderOriginStatusColumn(): void
+    {
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('pos_orders', 'origin_status')) {
+            \Illuminate\Support\Facades\Schema::table('pos_orders', function ($table) {
+                $table->string('origin_status', 32)->nullable();
+            });
+        }
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('pos_orders', 'process_stage_id')) {
+            \Illuminate\Support\Facades\Schema::table('pos_orders', function ($table) {
+                $table->string('process_stage_id', 64)->nullable();
+                $table->string('process_stage_name', 150)->nullable();
+            });
+        }
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('pos_orders', 'order_type_id')) {
+            \Illuminate\Support\Facades\Schema::table('pos_orders', function ($table) {
+                $table->string('order_type_id', 64)->nullable();
+                $table->string('order_type_name', 150)->nullable();
+            });
+        }
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('pos_orders', 'documents')) {
+            \Illuminate\Support\Facades\Schema::table('pos_orders', function ($table) {
+                $table->json('documents')->nullable();
+            });
+        }
+    }
+
     private function activateOrderInCart(Business $business, $user, PosOrder $order): array
     {
+        $this->ensureOrderOriginStatusColumn();
         DB::transaction(function () use ($business, $user, $order) {
             $currentCart = $this->getActiveCart($business, $user);
             if ($currentCart && $currentCart->id !== $order->id) {
@@ -693,10 +1057,14 @@ class PosCartController extends Controller
                     $currentCart->save();
                 } else {
                     $currentCart->status = 'in_progress';
+                    $currentCart->origin_status = 'in_progress';
                     $currentCart->save();
                 }
             }
 
+            if ($order->status !== 'cart') {
+                $order->origin_status = $order->status;
+            }
             $order->status = 'cart';
             $order->created_by = $user?->id ?? $order->created_by;
             $order->save();
@@ -924,6 +1292,265 @@ class PosCartController extends Controller
         ]);
     }
 
+    public function updateOrderType(Request $request)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Active business not found.'], 404);
+        }
+
+        $validator = Validator::make($request->all(), [
+            'order_type_id' => 'nullable|string|max:64',
+            'order_type_name' => 'nullable|string|max:150',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json(['status' => false, 'message' => $validator->errors()->first()], 422);
+        }
+
+        $this->ensureOrderOriginStatusColumn();
+        $cart = $this->getActiveCart($business, $request->user());
+        if (!$cart) {
+            return response()->json(['status' => false, 'message' => 'Active cart not found.'], 404);
+        }
+
+        $cart->order_type_id = $request->input('order_type_id') ?: null;
+        $cart->order_type_name = $request->input('order_type_name') ?: null;
+        $cart->save();
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Order type updated.',
+            'data' => $this->cartPayload($business, $cart),
+        ]);
+    }
+
+    public function updateOrderPayment(Request $request, $id)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Active business not found.'], 404);
+        }
+
+        $validator = Validator::make($request->all(), [
+            'cash_paid' => 'nullable|numeric|min:0',
+            'card_paid' => 'nullable|numeric|min:0',
+            'bank_paid' => 'nullable|numeric|min:0',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json(['status' => false, 'message' => $validator->errors()->first()], 422);
+        }
+
+        $order = PosOrder::where('business_id', $business->id)
+            ->where('is_deleted', false)
+            ->find($id);
+
+        if (!$order) {
+            return response()->json(['status' => false, 'message' => 'Order not found.'], 404);
+        }
+
+        if (\Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')) {
+            $lastClosingAt = DB::table('pos_end_of_day_closings')
+                ->where('business_id', $business->id)
+                ->max('created_at');
+            $orderRefTime = $order->completed_at ?: $order->updated_at ?: $order->created_at;
+            if ($lastClosingAt && $orderRefTime && strtotime((string) $orderRefTime) <= strtotime((string) $lastClosingAt)) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'A payment cannot be changed after its daily closing has been submitted.',
+                ], 422);
+            }
+        }
+
+        $cash = round((float) $request->input('cash_paid', 0), 2);
+        $card = round((float) $request->input('card_paid', 0), 2);
+        $bank = round((float) $request->input('bank_paid', 0), 2);
+        $received = round($cash + $card + $bank, 2);
+        $saleTotal = max(0.0, round((float) ($order->total_amount ?? 0), 2));
+
+        if ($received > $saleTotal + 0.001) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Total payment cannot exceed the sale total.',
+            ], 422);
+        }
+
+        $order->cash_paid = $cash;
+        $order->card_paid = $card;
+        $order->bank_paid = $bank;
+        $order->paid_amount = $received;
+        $order->balance_amount = max(0.0, round($saleTotal - $received, 2));
+        $order->change_amount = 0.0;
+        $order->save();
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Payment updated successfully.',
+            'data' => $order->fresh('items'),
+        ]);
+    }
+
+    public function uploadOrderDocuments(Request $request, $id)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Active business not found.'], 404);
+        }
+
+        $this->ensureOrderOriginStatusColumn();
+
+        $order = PosOrder::where('business_id', $business->id)
+            ->where('is_deleted', false)
+            ->find($id);
+
+        if (!$order) {
+            return response()->json(['status' => false, 'message' => 'Order not found.'], 404);
+        }
+
+        $validator = Validator::make($request->all(), [
+            'files' => 'required|array|min:1',
+            'files.*' => 'file|mimes:jpg,jpeg,png,webp,gif,pdf|max:10240',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json(['status' => false, 'message' => $validator->errors()->first()], 422);
+        }
+
+        $existing = is_array($order->documents) ? $order->documents : [];
+        foreach ($request->file('files', []) as $file) {
+            $path = $file->store('pos_documents', 'public');
+            $existing[] = [
+                'id' => (string) \Illuminate\Support\Str::uuid(),
+                'name' => $file->getClientOriginalName(),
+                'path' => $path,
+                'url' => asset('storage/' . $path),
+                'mime_type' => $file->getClientMimeType(),
+                'created_at' => now()->toIso8601String(),
+            ];
+        }
+
+        $order->documents = array_values($existing);
+        $order->save();
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Documents uploaded successfully.',
+            'data' => $order->fresh('items'),
+        ]);
+    }
+
+    public function deleteOrderDocument(Request $request, $id, $docId)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Active business not found.'], 404);
+        }
+
+        $this->ensureOrderOriginStatusColumn();
+
+        $order = PosOrder::where('business_id', $business->id)
+            ->where('is_deleted', false)
+            ->find($id);
+
+        if (!$order) {
+            return response()->json(['status' => false, 'message' => 'Order not found.'], 404);
+        }
+
+        $existing = is_array($order->documents) ? $order->documents : [];
+        $remaining = [];
+        foreach ($existing as $doc) {
+            if ((string) ($doc['id'] ?? '') === (string) $docId) {
+                if (!empty($doc['path'])) {
+                    \Illuminate\Support\Facades\Storage::disk('public')->delete($doc['path']);
+                }
+                continue;
+            }
+            $remaining[] = $doc;
+        }
+
+        $order->documents = array_values($remaining);
+        $order->save();
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Document deleted.',
+            'data' => $order->fresh('items'),
+        ]);
+    }
+
+    private function deductPurchaseOrderStock(PosOrder $order): void
+    {
+        $items = $order->items()->get();
+        foreach ($items as $it) {
+            if (!$this->shouldAffectStock((string) ($it->transaction_type ?? 'sale'))) {
+                continue;
+            }
+            $targetProductId = (string) ($it->variation_id ?: $it->product_id);
+            $toDeduct = max(0, (int) $it->qty);
+            if ($targetProductId === '' || $toDeduct <= 0) {
+                continue;
+            }
+
+            $rawSerial = trim((string) ($it->imei_serial_no ?? ''));
+            if ($rawSerial !== '') {
+                $cleanSerial = preg_replace('/^(IMEI No|Serial No)\s*:\s*/i', '', $rawSerial);
+                $matchedRow = DB::table('purchase_order_items')
+                    ->join('purchase_orders', 'purchase_orders.id', '=', 'purchase_order_items.purchase_order_id')
+                    ->where('purchase_orders.is_deleted', false)
+                    ->where('purchase_orders.status', 'completed')
+                    ->where('purchase_order_items.product_id', $targetProductId)
+                    ->where('purchase_order_items.received_quantity', '>', 0)
+                    ->where('purchase_order_items.imei_serial_no', 'ilike', "%{$cleanSerial}%")
+                    ->orderBy('purchase_order_items.created_at', 'asc')
+                    ->select('purchase_order_items.id', 'purchase_order_items.received_quantity')
+                    ->first();
+
+                if ($matchedRow) {
+                    $take = min((int) $matchedRow->received_quantity, $toDeduct);
+                    DB::table('purchase_order_items')
+                        ->where('id', $matchedRow->id)
+                        ->update([
+                            'received_quantity' => max(0, (int) $matchedRow->received_quantity - $take),
+                            'updated_at' => now(),
+                        ]);
+                    $toDeduct -= $take;
+                }
+            }
+
+            if ($toDeduct <= 0) {
+                continue;
+            }
+
+            $poRows = DB::table('purchase_order_items')
+                ->join('purchase_orders', 'purchase_orders.id', '=', 'purchase_order_items.purchase_order_id')
+                ->where('purchase_orders.is_deleted', false)
+                ->where('purchase_orders.status', 'completed')
+                ->where('purchase_order_items.product_id', $targetProductId)
+                ->where('purchase_order_items.received_quantity', '>', 0)
+                ->orderBy('purchase_order_items.created_at', 'asc')
+                ->select('purchase_order_items.id', 'purchase_order_items.received_quantity')
+                ->get();
+
+            foreach ($poRows as $poRow) {
+                if ($toDeduct <= 0) {
+                    break;
+                }
+                $avail = (int) $poRow->received_quantity;
+                $take = min($avail, $toDeduct);
+                if ($take > 0) {
+                    DB::table('purchase_order_items')
+                        ->where('id', $poRow->id)
+                        ->update([
+                            'received_quantity' => max(0, $avail - $take),
+                            'updated_at' => now(),
+                        ]);
+                    $toDeduct -= $take;
+                }
+            }
+        }
+    }
+
     public function processPayment(Request $request)
     {
         $business = $this->resolveActiveBusiness($request);
@@ -961,6 +1588,7 @@ class PosCartController extends Controller
         $change = max(0.0, round($received - $grandTotal, 2));
         $balance = max(0.0, round($grandTotal - $received, 2));
 
+        $this->ensureOrderOriginStatusColumn();
         $targetStatus = $request->input('status');
         $cart->cash_paid = $cash;
         $cart->card_paid = $card;
@@ -969,20 +1597,52 @@ class PosCartController extends Controller
         $cart->change_amount = $change;
         $cart->balance_amount = $balance;
         $cart->status = $targetStatus;
+        $cart->origin_status = $targetStatus;
+        if ($request->has('process_stage_id')) {
+            $cart->process_stage_id = $request->input('process_stage_id') ?: null;
+        }
+        if ($request->has('process_stage_name')) {
+            $cart->process_stage_name = $request->input('process_stage_name') ?: null;
+        }
+        if ($request->has('order_type_id')) {
+            $cart->order_type_id = $request->input('order_type_id') ?: null;
+        }
+        if ($request->has('order_type_name')) {
+            $cart->order_type_name = $request->input('order_type_name') ?: null;
+        }
         $cart->served_by = $user?->id;
-        $cart->served_by_name = $user?->name ?? 'Staff';
+        $cart->served_by_name = $this->resolveUserName($user, $business);
 
-        if ($request->filled('notes')) {
-            $cart->notes = $request->input('notes');
+        if ($request->has('notes')) {
+            $cart->notes = $request->input('notes') ?: null;
         }
         if ($request->filled('customer_name')) {
-            $cart->customer_name = $request->input('customer_name');
+            $custNameInput = trim((string) $request->input('customer_name'));
+            $cart->customer_name = $custNameInput;
+            $matchedCust = \App\Models\PosCustomer::where('business_id', $business->id)
+                ->where('is_deleted', false)
+                ->whereRaw('LOWER(TRIM(full_name)) = LOWER(TRIM(?))', [$custNameInput])
+                ->first();
+            if ($matchedCust) {
+                $cart->customer_id = $matchedCust->id;
+            }
+        } elseif ($request->has('customer_name') && $request->input('customer_name') === null) {
+            $cart->customer_id = null;
+            $cart->customer_name = null;
+            $cart->customer_phone = null;
         }
         if ($request->filled('customer_phone')) {
             $cart->customer_phone = $request->input('customer_phone');
         }
         if ($targetStatus === 'completed') {
+            if ($cart->balance_amount > 0 && empty($cart->customer_id) && empty($cart->customer_name)) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Please Add customer details to complete order on credit!',
+                ], 422);
+            }
             $cart->completed_at = now();
+            $this->deductPurchaseOrderStock($cart);
         }
         $cart->save();
 
@@ -1000,8 +1660,8 @@ class PosCartController extends Controller
         if (!\Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')) {
             \Illuminate\Support\Facades\Schema::create('pos_end_of_day_closings', function ($table) {
                 $table->uuid('id')->primary();
-                $table->uuid('business_id')->nullable()->index();
-                $table->uuid('user_id')->nullable();
+                $table->string('business_id', 64)->nullable()->index();
+                $table->string('user_id', 64)->nullable();
                 $table->string('user_name')->nullable();
                 $table->date('closing_date')->index();
                 $table->decimal('actual_cash', 15, 2)->default(0);
@@ -1013,35 +1673,68 @@ class PosCartController extends Controller
                 $table->decimal('variance_total', 15, 2)->default(0);
                 $table->jsonb('summary_snapshot')->nullable();
                 $table->text('notes')->nullable();
+                $table->string('business_closing_id', 64)->nullable()->index();
                 $table->timestamps();
             });
+            return;
+        }
+
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('pos_end_of_day_closings', 'business_closing_id')) {
+            \Illuminate\Support\Facades\Schema::table('pos_end_of_day_closings', function ($table) {
+                $table->string('business_closing_id', 64)->nullable()->index();
+            });
+        }
+
+        // Migrate legacy uuid columns to varchar(64) so integer business_id / user_id values work cleanly
+        try {
+            $colType = DB::table('information_schema.columns')
+                ->where('table_name', 'pos_end_of_day_closings')
+                ->where('column_name', 'business_id')
+                ->value('data_type');
+            if ($colType === 'uuid') {
+                DB::statement('ALTER TABLE pos_end_of_day_closings ALTER COLUMN business_id TYPE VARCHAR(64) USING business_id::text');
+                DB::statement('ALTER TABLE pos_end_of_day_closings ALTER COLUMN user_id TYPE VARCHAR(64) USING user_id::text');
+            }
+        } catch (\Throwable $e) {
+            // Ignore if already converted or non-pgsql driver
         }
     }
 
     private function buildEndOfDayData($business, ?string $dateStr, ?int $tzOffsetMinutes = null): array
     {
-        $closing = null;
+        $submittedClosings = [];
         $lastClosing = null;
         if (\Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')) {
+            $this->ensureEndOfDayTable();
             if ($dateStr !== null && $dateStr !== '') {
-                $closing = DB::table('pos_end_of_day_closings')
-                    ->where('business_id', $business->id)
+                $rows = DB::table('pos_end_of_day_closings')
+                    ->where('business_id', (string) $business->id)
                     ->whereDate('closing_date', $dateStr)
-                    ->orderByDesc('created_at')
-                    ->first();
+                    ->orderBy('created_at', 'asc')
+                    ->get();
 
-                if ($closing && !empty($closing->summary_snapshot)) {
-                    $decoded = json_decode($closing->summary_snapshot, true);
-                    if (is_array($decoded)) {
-                        $decoded['date'] = $dateStr;
-                        $decoded['closing'] = $closing;
-                        return $decoded;
-                    }
+                foreach ($rows as $idx => $row) {
+                    $decoded = !empty($row->summary_snapshot) ? json_decode($row->summary_snapshot, true) : null;
+                    $submittedClosings[] = [
+                        'id' => $row->id,
+                        'closing_number' => $idx + 1,
+                        'user_name' => $row->user_name ?? 'Staff',
+                        'closing_date' => $row->closing_date,
+                        'created_at' => $row->created_at ? \Carbon\Carbon::parse($row->created_at, config('app.timezone', 'UTC'))->toIso8601String() : null,
+                        'actual_cash' => (float) ($row->actual_cash ?? 0),
+                        'actual_card' => (float) ($row->actual_card ?? 0),
+                        'actual_bank' => (float) ($row->actual_bank ?? 0),
+                        'expected_cash' => (float) ($row->expected_cash ?? 0),
+                        'expected_card' => (float) ($row->expected_card ?? 0),
+                        'expected_bank' => (float) ($row->expected_bank ?? 0),
+                        'variance_total' => (float) ($row->variance_total ?? 0),
+                        'snapshot' => is_array($decoded) ? $decoded : null,
+                    ];
                 }
             }
 
             $lastClosing = DB::table('pos_end_of_day_closings')
-                ->where('business_id', $business->id)
+                ->where('business_id', (string) $business->id)
                 ->orderByDesc('created_at')
                 ->first();
         }
@@ -1064,11 +1757,14 @@ class PosCartController extends Controller
         $receivedBank = 0.0;
         $totalSale = 0.0;
         $dueBalance = 0.0;
+        $itemDiscountTotal = 0.0;
+        $orderDiscountTotal = 0.0;
         $retTradeCash = 0.0;
         $retTradeCard = 0.0;
         $retTradeBank = 0.0;
 
         $categorySales = [];
+        $serializedItems = [];
         $productIds = [];
         foreach ($orders as $order) {
             $receivedCash += (float) ($order->cash_paid ?? 0);
@@ -1076,8 +1772,11 @@ class PosCartController extends Controller
             $receivedBank += (float) ($order->bank_paid ?? 0);
             $totalSale += (float) ($order->total_amount ?? 0);
             $dueBalance += max(0.0, (float) ($order->balance_amount ?? 0));
+            $orderDiscountTotal += (float) ($order->order_discount_amount ?? 0);
 
+            $orderItemDisc = 0.0;
             foreach ($order->items as $item) {
+                $orderItemDisc += (float) ($item->discount ?? 0);
                 if ($item->product_id) {
                     $productIds[] = (string) $item->product_id;
                 }
@@ -1085,22 +1784,35 @@ class PosCartController extends Controller
                     $productIds[] = (string) $item->variation_id;
                 }
             }
+            $itemDiscountTotal += ($order->discount_amount !== null) ? (float) $order->discount_amount : $orderItemDisc;
         }
 
         $productCategoriesById = [];
+        $productIsSerializedById = [];
         $productIds = array_values(array_unique($productIds));
         if (!empty($productIds)) {
             $prods = \App\Models\Product::with('category')
                 ->whereIn('id', $productIds)
-                ->get(['id', 'category_id', 'parent_product_id']);
+                ->get(['id', 'category_id', 'parent_product_id', 'is_serialized']);
             foreach ($prods as $pr) {
                 $catTitle = optional($pr->category)->title ?: 'Uncategorized';
                 $productCategoriesById[(string) $pr->id] = $catTitle;
+                $productIsSerializedById[(string) $pr->id] = (bool) ($pr->is_serialized ?? false);
             }
         }
 
         foreach ($orders as $order) {
             foreach ($order->items as $item) {
+                $isProdSerialized = $productIsSerializedById[(string) ($item->variation_id ?: $item->product_id)]
+                    ?? $productIsSerializedById[(string) $item->product_id]
+                    ?? false;
+                if ($isProdSerialized && !empty($item->imei_serial_no)) {
+                    $serializedItems[] = [
+                        'name' => $item->product_name ?: 'Item',
+                        'imei_serial_no' => (string) $item->imei_serial_no,
+                        'price' => round((float) ($item->line_total ?? ((float) ($item->unit_price ?? 0) * (int) ($item->qty ?? 1))), 2),
+                    ];
+                }
                 $tx = strtolower((string) ($item->transaction_type ?? 'sale'));
                 $amt = abs((float) ($item->line_total ?? ((float) ($item->unit_price ?? 0) * (int) ($item->qty ?? 1))));
                 if (in_array($tx, ['return', 'trade'], true)) {
@@ -1164,13 +1876,79 @@ class PosCartController extends Controller
             }
         }
 
-        $availCash = round(max(0, $receivedCash - $retTradeCash - $expSalesCash), 2);
-        $availCard = round(max(0, $receivedCard - $retTradeCard - $expSalesCard), 2);
-        $availBank = round(max(0, $receivedBank - $retTradeBank - $expSalesBank), 2);
+        $inStoreCash = 0.0;
+        $inStoreCard = 0.0;
+        $inStoreBank = 0.0;
+        $reserveSupCash = 0.0;
+        $reserveSupCard = 0.0;
+        $reserveSupBank = 0.0;
+        $supplierSalesItems = [];
+        $supplierReserveItems = [];
+
+        if (\Illuminate\Support\Facades\Schema::hasTable('supplier_ledgers')) {
+            $ownerId = $this->activeBusinessId() ?: (string) ($business->owner_id ?? '');
+            if ($ownerId !== '') {
+                $supLedgerQuery = $this->scopeTenantBusiness(
+                    \App\Models\SupplierLedger::with('supplier')
+                        ->where('business_id', $ownerId)
+                        ->where('transaction_type', 'payment')
+                        ->where('is_deleted', false),
+                    'supplier_ledgers'
+                );
+                if ($lastClosing && !empty($lastClosing->created_at)) {
+                    $supLedgerQuery->where('created_at', '>', $lastClosing->created_at);
+                }
+                $supPayments = $supLedgerQuery->get();
+
+                foreach ($supPayments as $sp) {
+                    $amt = (float) ($sp->payment_amount ?? 0);
+                    if ($amt <= 0) {
+                        continue;
+                    }
+                    $ptype = strtolower(trim((string) ($sp->payment_type ?? 'cash')));
+                    $supName = optional($sp->supplier)->supplier_name
+                        ?: (optional($sp->supplier)->full_name ?: 'Supplier');
+                    $supKey = (string) ($sp->supplier_id ?: $supName);
+
+                    if ($sp->use_pos_balance) {
+                        if (str_contains($ptype, 'card')) {
+                            $inStoreCard += $amt;
+                        } elseif (str_contains($ptype, 'bank')) {
+                            $inStoreBank += $amt;
+                        } else {
+                            $inStoreCash += $amt;
+                        }
+                        if (!isset($supplierSalesItems[$supKey])) {
+                            $supplierSalesItems[$supKey] = ['name' => $supName, 'amount' => 0.0];
+                        }
+                        $supplierSalesItems[$supKey]['amount'] = round($supplierSalesItems[$supKey]['amount'] + $amt, 2);
+                    } else {
+                        if (str_contains($ptype, 'card')) {
+                            $reserveSupCard += $amt;
+                        } elseif (str_contains($ptype, 'bank')) {
+                            $reserveSupBank += $amt;
+                        } else {
+                            $reserveSupCash += $amt;
+                        }
+                        if (!isset($supplierReserveItems[$supKey])) {
+                            $supplierReserveItems[$supKey] = ['name' => $supName, 'amount' => 0.0];
+                        }
+                        $supplierReserveItems[$supKey]['amount'] = round($supplierReserveItems[$supKey]['amount'] + $amt, 2);
+                    }
+                }
+            }
+        }
+
+        $availCash = round(max(0, $receivedCash - $retTradeCash - $inStoreCash - $expSalesCash), 2);
+        $availCard = round(max(0, $receivedCard - $retTradeCard - $inStoreCard - $expSalesCard), 2);
+        $availBank = round(max(0, $receivedBank - $retTradeBank - $inStoreBank - $expSalesBank), 2);
 
         $totalSalesExp = round($expSalesCash + $expSalesCard + $expSalesBank, 2);
         $totalReserveExp = round($expReserveCash + $expReserveCard + $expReserveBank, 2);
         $totalRetTrade = round($retTradeCash + $retTradeCard + $retTradeBank, 2);
+        $totalInStore = round($inStoreCash + $inStoreCard + $inStoreBank, 2);
+        $totalReserveSup = round($reserveSupCash + $reserveSupCard + $reserveSupBank, 2);
+        $totalSupplierPayments = round($totalInStore + $totalReserveSup, 2);
 
         return [
             'date' => $dateStr,
@@ -1178,21 +1956,21 @@ class PosCartController extends Controller
                 'cash' => [
                     'received' => round($receivedCash, 2),
                     'paid_ret_trade' => round($retTradeCash, 2),
-                    'in_store_payment' => 0.0,
+                    'in_store_payment' => round($inStoreCash, 2),
                     'expense' => round($expSalesCash, 2),
                     'available' => $availCash,
                 ],
                 'card' => [
                     'received' => round($receivedCard, 2),
                     'paid_ret_trade' => round($retTradeCard, 2),
-                    'in_store_payment' => 0.0,
+                    'in_store_payment' => round($inStoreCard, 2),
                     'expense' => round($expSalesCard, 2),
                     'available' => $availCard,
                 ],
                 'bank' => [
                     'received' => round($receivedBank, 2),
                     'paid_ret_trade' => round($retTradeBank, 2),
-                    'in_store_payment' => 0.0,
+                    'in_store_payment' => round($inStoreBank, 2),
                     'expense' => round($expSalesBank, 2),
                     'available' => $availBank,
                 ],
@@ -1202,19 +1980,28 @@ class PosCartController extends Controller
                 'orders_count' => $orders->count(),
                 'received' => round($receivedCash + $receivedCard + $receivedBank, 2),
                 'due_balance' => round($dueBalance, 2),
+                'item_discount' => round($itemDiscountTotal, 2),
+                'order_discount' => round($orderDiscountTotal, 2),
                 'grand_total' => round($totalSale + $dueBalance, 2),
-                'total_payments' => round($totalSalesExp + $totalReserveExp + $totalRetTrade, 2),
+                'total_payments' => round($totalSalesExp + $totalReserveExp + $totalRetTrade + $totalSupplierPayments, 2),
                 'payments_from_sales' => [
-                    'total' => round($totalSalesExp + $totalRetTrade, 2),
-                    'cash' => round($expSalesCash + $retTradeCash, 2),
-                    'card' => round($expSalesCard + $retTradeCard, 2),
-                    'bank' => round($expSalesBank + $retTradeBank, 2),
+                    'total' => round($totalSalesExp + $totalRetTrade + $totalInStore, 2),
+                    'cash' => round($expSalesCash + $retTradeCash + $inStoreCash, 2),
+                    'card' => round($expSalesCard + $retTradeCard + $inStoreCard, 2),
+                    'bank' => round($expSalesBank + $retTradeBank + $inStoreBank, 2),
                 ],
                 'payments_from_reserve' => [
-                    'total' => $totalReserveExp,
-                    'cash' => round($expReserveCash, 2),
-                    'card' => round($expReserveCard, 2),
-                    'bank' => round($expReserveBank, 2),
+                    'total' => round($totalReserveExp + $totalReserveSup, 2),
+                    'cash' => round($expReserveCash + $reserveSupCash, 2),
+                    'card' => round($expReserveCard + $reserveSupCard, 2),
+                    'bank' => round($expReserveBank + $reserveSupBank, 2),
+                ],
+                'supplier_payments' => [
+                    'total' => $totalSupplierPayments,
+                    'from_sales_total' => $totalInStore,
+                    'from_reserve_total' => $totalReserveSup,
+                    'from_sales' => array_values($supplierSalesItems),
+                    'from_reserve' => array_values($supplierReserveItems),
                 ],
                 'total_expense' => [
                     'total' => round($totalSalesExp + $totalReserveExp, 2),
@@ -1225,7 +2012,9 @@ class PosCartController extends Controller
             ],
             'sales_summary' => array_values($categorySales),
             'expense_summary' => array_values($expenseSummaryMap),
-            'closing' => $closing,
+            'serialized_items' => $serializedItems,
+            'submitted_closings' => $submittedClosings,
+            'business_name' => $business->name ?? 'Store',
         ];
     }
 
@@ -1253,7 +2042,7 @@ class PosCartController extends Controller
         return response()->json([
             'status' => true,
             'data' => array_merge($this->buildEndOfDayData($business, $dateStr, $tzOffsetMinutes), [
-                'user_name' => $user?->name ?? 'Staff',
+                'user_name' => $this->resolveUserName($user, $business),
             ]),
         ]);
     }
@@ -1290,12 +2079,13 @@ class PosCartController extends Controller
         $actualBank = round((float) $request->input('actual_bank', 0), 2);
         $varianceTotal = round(($actualCash - $expectedCash) + ($actualCard - $expectedCard) + ($actualBank - $expectedBank), 2);
 
+        $staffName = $this->resolveUserName($user, $business);
         $id = (string) \Illuminate\Support\Str::uuid();
         DB::table('pos_end_of_day_closings')->insert([
             'id' => $id,
-            'business_id' => $business->id,
-            'user_id' => $user?->id,
-            'user_name' => $user?->name ?? 'Staff',
+            'business_id' => (string) $business->id,
+            'user_id' => $user ? (string) $user->id : null,
+            'user_name' => $staffName,
             'closing_date' => $dateStr,
             'actual_cash' => $actualCash,
             'actual_card' => $actualCard,
@@ -1313,7 +2103,362 @@ class PosCartController extends Controller
         return response()->json([
             'status' => true,
             'message' => 'End of Day closing submitted successfully.',
-            'data' => $this->buildEndOfDayData($business, $dateStr, $tzOffsetMinutes),
+            'data' => array_merge($this->buildEndOfDayData($business, $dateStr, $tzOffsetMinutes), [
+                'user_name' => $user?->name ?? 'Staff',
+            ]),
+        ]);
+    }
+
+    public function undoEndOfDay(Request $request, string $id)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Business not found.'], 404);
+        }
+
+        if (!\Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')) {
+            return response()->json(['status' => false, 'message' => 'Closing table not found.'], 404);
+        }
+
+        $deleted = DB::table('pos_end_of_day_closings')
+            ->where('id', $id)
+            ->where('business_id', (string) $business->id)
+            ->delete();
+
+        if (!$deleted) {
+            return response()->json(['status' => false, 'message' => 'Closing record not found.'], 404);
+        }
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Closing undone successfully.',
+        ]);
+    }
+
+    private function ensureBusinessClosingTable(): void
+    {
+        if (!\Illuminate\Support\Facades\Schema::hasTable('pos_business_closings')) {
+            \Illuminate\Support\Facades\Schema::create('pos_business_closings', function ($table) {
+                $table->uuid('id')->primary();
+                $table->string('business_id', 64)->nullable()->index();
+                $table->string('user_id', 64)->nullable();
+                $table->string('user_name')->nullable();
+                $table->string('closing_month', 7)->index();
+                $table->decimal('actual_cash', 15, 2)->default(0);
+                $table->decimal('actual_card', 15, 2)->default(0);
+                $table->decimal('actual_bank', 15, 2)->default(0);
+                $table->decimal('expected_cash', 15, 2)->default(0);
+                $table->decimal('expected_card', 15, 2)->default(0);
+                $table->decimal('expected_bank', 15, 2)->default(0);
+                $table->decimal('variance_total', 15, 2)->default(0);
+                $table->jsonb('summary_snapshot')->nullable();
+                $table->timestamps();
+            });
+        }
+    }
+
+    private function aggregateDailyClosings($dailyRows): array
+    {
+        $ps = [
+            'cash' => ['received' => 0.0, 'paid_ret_trade' => 0.0, 'in_store_payment' => 0.0, 'expense' => 0.0, 'available' => 0.0, 'actual' => 0.0],
+            'card' => ['received' => 0.0, 'paid_ret_trade' => 0.0, 'in_store_payment' => 0.0, 'expense' => 0.0, 'available' => 0.0, 'actual' => 0.0],
+            'bank' => ['received' => 0.0, 'paid_ret_trade' => 0.0, 'in_store_payment' => 0.0, 'expense' => 0.0, 'available' => 0.0, 'actual' => 0.0],
+        ];
+
+        $totalSale = 0.0;
+        $ordersCount = 0;
+        $receivedTotal = 0.0;
+        $dueBalance = 0.0;
+        $itemDiscount = 0.0;
+        $orderDiscount = 0.0;
+        $grandTotal = 0.0;
+        $totalPayments = 0.0;
+        $payFromSales = ['total' => 0.0, 'cash' => 0.0, 'card' => 0.0, 'bank' => 0.0];
+        $payFromReserve = ['total' => 0.0, 'cash' => 0.0, 'card' => 0.0, 'bank' => 0.0];
+        $expTotal = ['total' => 0.0, 'sales' => ['cash' => 0.0, 'card' => 0.0, 'bank' => 0.0], 'reserve' => ['cash' => 0.0, 'card' => 0.0, 'bank' => 0.0]];
+        $totalRetTrade = 0.0;
+
+        $salesMap = [];
+        $expenseMap = [];
+        $serializedItems = [];
+        $dailyClosings = [];
+
+        foreach ($dailyRows as $idx => $row) {
+            $snap = !empty($row->summary_snapshot) ? json_decode($row->summary_snapshot, true) : [];
+            $rps = $snap['payment_summary'] ?? [];
+            $rst = $snap['summary_totals'] ?? [];
+
+            foreach (['cash', 'card', 'bank'] as $k) {
+                $ps[$k]['received'] += (float) ($rps[$k]['received'] ?? 0);
+                $ps[$k]['paid_ret_trade'] += (float) ($rps[$k]['paid_ret_trade'] ?? 0);
+                $ps[$k]['in_store_payment'] += (float) ($rps[$k]['in_store_payment'] ?? 0);
+                $ps[$k]['expense'] += (float) ($rps[$k]['expense'] ?? 0);
+                $ps[$k]['available'] += (float) ($rps[$k]['available'] ?? 0);
+            }
+            $ps['cash']['actual'] += (float) ($row->actual_cash ?? 0);
+            $ps['card']['actual'] += (float) ($row->actual_card ?? 0);
+            $ps['bank']['actual'] += (float) ($row->actual_bank ?? 0);
+
+            $totalSale += (float) ($rst['total_sale'] ?? 0);
+            $ordersCount += (int) ($rst['orders_count'] ?? 0);
+            $receivedTotal += (float) ($rst['received'] ?? 0);
+            $dueBalance += (float) ($rst['due_balance'] ?? 0);
+            $itemDiscount += (float) ($rst['item_discount'] ?? 0);
+            $orderDiscount += (float) ($rst['order_discount'] ?? 0);
+            $grandTotal += (float) ($rst['grand_total'] ?? 0);
+            $totalPayments += (float) ($rst['total_payments'] ?? 0);
+            $totalRetTrade += (float) ($rst['total_returns_trade'] ?? 0);
+
+            foreach (['total', 'cash', 'card', 'bank'] as $k) {
+                $payFromSales[$k] += (float) ($rst['payments_from_sales'][$k] ?? 0);
+                $payFromReserve[$k] += (float) ($rst['payments_from_reserve'][$k] ?? 0);
+            }
+            $expTotal['total'] += (float) ($rst['total_expense']['total'] ?? 0);
+            foreach (['cash', 'card', 'bank'] as $k) {
+                $expTotal['sales'][$k] += (float) ($rst['total_expense']['sales'][$k] ?? 0);
+                $expTotal['reserve'][$k] += (float) ($rst['total_expense']['reserve'][$k] ?? 0);
+            }
+
+            foreach (($snap['sales_summary'] ?? []) as $s) {
+                $cat = $s['category'] ?? 'Uncategorized';
+                if (!isset($salesMap[$cat])) {
+                    $salesMap[$cat] = ['category' => $cat, 'qty' => 0, 'amount' => 0.0];
+                }
+                $salesMap[$cat]['qty'] += (int) ($s['qty'] ?? 0);
+                $salesMap[$cat]['amount'] += (float) ($s['amount'] ?? 0);
+            }
+
+            foreach (($snap['expense_summary'] ?? []) as $ex) {
+                $cat = $ex['category'] ?? 'Expense';
+                if (!isset($expenseMap[$cat])) {
+                    $expenseMap[$cat] = ['category' => $cat, 'amount' => 0.0];
+                }
+                $expenseMap[$cat]['amount'] += (float) ($ex['amount'] ?? 0);
+            }
+
+            foreach (($snap['serialized_items'] ?? []) as $si) {
+                $serializedItems[] = $si;
+            }
+
+            $rowCalc = (float) ($rps['cash']['received'] ?? 0) + (float) ($rps['card']['received'] ?? 0) + (float) ($rps['bank']['received'] ?? 0);
+            $rowRet = (float) ($rps['cash']['paid_ret_trade'] ?? 0) + (float) ($rps['card']['paid_ret_trade'] ?? 0) + (float) ($rps['bank']['paid_ret_trade'] ?? 0);
+            $rowIn = (float) ($rps['cash']['in_store_payment'] ?? 0) + (float) ($rps['card']['in_store_payment'] ?? 0) + (float) ($rps['bank']['in_store_payment'] ?? 0);
+            $rowExp = (float) ($rps['cash']['expense'] ?? 0) + (float) ($rps['card']['expense'] ?? 0) + (float) ($rps['bank']['expense'] ?? 0);
+            $rowAvail = (float) ($row->expected_cash ?? 0) + (float) ($row->expected_card ?? 0) + (float) ($row->expected_bank ?? 0);
+            $rowAct = (float) ($row->actual_cash ?? 0) + (float) ($row->actual_card ?? 0) + (float) ($row->actual_bank ?? 0);
+
+            $dailyClosings[] = [
+                'sr_no' => $idx + 1,
+                'id' => $row->id,
+                'date' => $row->created_at ? \Carbon\Carbon::parse($row->created_at, config('app.timezone', 'UTC'))->toIso8601String() : null,
+                'closing_date' => $row->closing_date,
+                'user_name' => $row->user_name ?? 'Staff',
+                'calculated' => round($rowCalc, 2),
+                'paid_ret_trade' => round($rowRet, 2),
+                'in_store_pay' => round($rowIn, 2),
+                'total_expense' => round($rowExp, 2),
+                'total' => round($rowAvail, 2),
+                'actual' => round($rowAct, 2),
+                'variance' => round($rowAct - $rowAvail, 2),
+                'balance' => round((float) ($rst['due_balance'] ?? 0), 2),
+                'snapshot' => $snap,
+            ];
+        }
+
+        return [
+            'payment_summary' => $ps,
+            'summary_totals' => [
+                'total_sale' => round($totalSale, 2),
+                'orders_count' => $ordersCount,
+                'received' => round($receivedTotal, 2),
+                'due_balance' => round($dueBalance, 2),
+                'item_discount' => round($itemDiscount, 2),
+                'order_discount' => round($orderDiscount, 2),
+                'grand_total' => round($grandTotal, 2),
+                'total_payments' => round($totalPayments, 2),
+                'payments_from_sales' => array_map(fn ($v) => round($v, 2), $payFromSales),
+                'payments_from_reserve' => array_map(fn ($v) => round($v, 2), $payFromReserve),
+                'total_expense' => [
+                    'total' => round($expTotal['total'], 2),
+                    'sales' => array_map(fn ($v) => round($v, 2), $expTotal['sales']),
+                    'reserve' => array_map(fn ($v) => round($v, 2), $expTotal['reserve']),
+                ],
+                'total_returns_trade' => round($totalRetTrade, 2),
+            ],
+            'daily_closings' => $dailyClosings,
+            'sales_summary' => array_values($salesMap),
+            'expense_summary' => array_values($expenseMap),
+            'serialized_items' => $serializedItems,
+        ];
+    }
+
+    private function buildBusinessClosingData(Business $business, string $monthStr): array
+    {
+        $this->ensureEndOfDayTable();
+        $this->ensureBusinessClosingTable();
+
+        $startOfMonth = \Carbon\Carbon::createFromFormat('Y-m', $monthStr)->startOfMonth()->toDateString();
+        $endOfMonth = \Carbon\Carbon::createFromFormat('Y-m', $monthStr)->endOfMonth()->toDateString();
+
+        $allMonthRows = DB::table('pos_end_of_day_closings')
+            ->where('business_id', (string) $business->id)
+            ->whereDate('closing_date', '>=', $startOfMonth)
+            ->whereDate('closing_date', '<=', $endOfMonth)
+            ->orderBy('created_at', 'asc')
+            ->get();
+
+        $pendingRows = $allMonthRows->filter(fn ($r) => empty($r->business_closing_id))->values();
+
+        $submittedBusinessClosings = DB::table('pos_business_closings')
+            ->where('business_id', (string) $business->id)
+            ->where('closing_month', $monthStr)
+            ->orderBy('created_at', 'asc')
+            ->get()
+            ->map(function ($row, $idx) {
+                $decoded = !empty($row->summary_snapshot) ? json_decode($row->summary_snapshot, true) : null;
+                return [
+                    'id' => $row->id,
+                    'closing_number' => $idx + 1,
+                    'user_name' => $row->user_name ?? 'Staff',
+                    'closing_month' => $row->closing_month,
+                    'created_at' => $row->created_at ? \Carbon\Carbon::parse($row->created_at, config('app.timezone', 'UTC'))->toIso8601String() : null,
+                    'actual_cash' => (float) ($row->actual_cash ?? 0),
+                    'actual_card' => (float) ($row->actual_card ?? 0),
+                    'actual_bank' => (float) ($row->actual_bank ?? 0),
+                    'expected_cash' => (float) ($row->expected_cash ?? 0),
+                    'expected_card' => (float) ($row->expected_card ?? 0),
+                    'expected_bank' => (float) ($row->expected_bank ?? 0),
+                    'variance_total' => (float) ($row->variance_total ?? 0),
+                    'snapshot' => is_array($decoded) ? $decoded : null,
+                ];
+            })
+            ->values()
+            ->all();
+
+        $currentAgg = $this->aggregateDailyClosings($pendingRows);
+        $totalAgg = $this->aggregateDailyClosings($allMonthRows);
+
+        return array_merge([
+            'month' => $monthStr,
+            'business_name' => $business->name ?? 'Store',
+            'submitted_business_closings' => $submittedBusinessClosings,
+            'total_business_closing' => $totalAgg,
+        ], $currentAgg);
+    }
+
+    public function getBusinessClosing(Request $request)
+    {
+        $user = $request->user();
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Business not found.'], 404);
+        }
+
+        $monthRaw = trim((string) $request->query('month', date('Y-m')));
+        try {
+            $monthStr = \Carbon\Carbon::createFromFormat('Y-m', $monthRaw)->format('Y-m');
+        } catch (\Throwable $e) {
+            $monthStr = date('Y-m');
+        }
+
+        return response()->json([
+            'status' => true,
+            'data' => array_merge($this->buildBusinessClosingData($business, $monthStr), [
+                'user_name' => $user?->name ?? 'Staff',
+            ]),
+        ]);
+    }
+
+    public function submitBusinessClosing(Request $request)
+    {
+        $user = $request->user();
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Business not found.'], 404);
+        }
+
+        $request->validate([
+            'closing_month' => 'required|string|size:7',
+        ]);
+
+        $monthStr = $request->input('closing_month');
+        $snapshot = $this->buildBusinessClosingData($business, $monthStr);
+        $dailyIds = array_values(array_filter(array_map(fn ($d) => $d['id'] ?? null, $snapshot['daily_closings'] ?? [])));
+        if (empty($dailyIds)) {
+            return response()->json([
+                'status' => false,
+                'message' => 'No pending daily closings to submit.',
+            ], 422);
+        }
+
+        $ps = $snapshot['payment_summary'] ?? [];
+
+        $expectedCash = (float) ($ps['cash']['available'] ?? 0);
+        $expectedCard = (float) ($ps['card']['available'] ?? 0);
+        $expectedBank = (float) ($ps['bank']['available'] ?? 0);
+        $actualCash = (float) ($ps['cash']['actual'] ?? $expectedCash);
+        $actualCard = (float) ($ps['card']['actual'] ?? $expectedCard);
+        $actualBank = (float) ($ps['bank']['actual'] ?? $expectedBank);
+
+        $id = (string) \Illuminate\Support\Str::uuid();
+        DB::table('pos_business_closings')->insert([
+            'id' => $id,
+            'business_id' => (string) $business->id,
+            'user_id' => $user ? (string) $user->id : null,
+            'user_name' => $user?->name ?? 'Staff',
+            'closing_month' => $monthStr,
+            'actual_cash' => round($actualCash, 2),
+            'actual_card' => round($actualCard, 2),
+            'actual_bank' => round($actualBank, 2),
+            'expected_cash' => round($expectedCash, 2),
+            'expected_card' => round($expectedCard, 2),
+            'expected_bank' => round($expectedBank, 2),
+            'variance_total' => round(($actualCash - $expectedCash) + ($actualCard - $expectedCard) + ($actualBank - $expectedBank), 2),
+            'summary_snapshot' => json_encode($snapshot),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+
+        DB::table('pos_end_of_day_closings')
+            ->where('business_id', (string) $business->id)
+            ->whereIn('id', $dailyIds)
+            ->update(['business_closing_id' => $id]);
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Business closing submitted successfully.',
+            'data' => array_merge($this->buildBusinessClosingData($business, $monthStr), [
+                'user_name' => $user?->name ?? 'Staff',
+            ]),
+        ]);
+    }
+
+    public function undoBusinessClosing(Request $request, string $id)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Business not found.'], 404);
+        }
+
+        $this->ensureEndOfDayTable();
+        $this->ensureBusinessClosingTable();
+        $deleted = DB::table('pos_business_closings')
+            ->where('id', $id)
+            ->where('business_id', (string) $business->id)
+            ->delete();
+
+        if (!$deleted) {
+            return response()->json(['status' => false, 'message' => 'Business closing record not found.'], 404);
+        }
+
+        DB::table('pos_end_of_day_closings')
+            ->where('business_id', (string) $business->id)
+            ->where('business_closing_id', $id)
+            ->update(['business_closing_id' => null]);
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Business closing undone successfully.',
         ]);
     }
 }

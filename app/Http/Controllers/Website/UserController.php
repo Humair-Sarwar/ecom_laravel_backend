@@ -69,6 +69,7 @@ class UserController extends Controller
             ], 401);
         }
         $user = User::where('email', $request->email)->first();
+        $user->recordLastLogin($request);
         $token = $user->createToken('auth_token')->plainTextToken;
         return response()->json([
             'status' => true,

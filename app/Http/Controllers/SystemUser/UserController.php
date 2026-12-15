@@ -202,11 +202,10 @@ class UserController extends Controller
 
         $callback = function () use ($users) {
             $file = fopen('php://output', 'w');
-            fputcsv($file, ['ID', 'First Name', 'Last Name', 'Email', 'Phone', 'Type', 'Business/Website', 'Status', 'Registered At', 'Last Login At', 'Last Login IP']);
+            fputcsv($file, ['First Name', 'Last Name', 'Email', 'Phone', 'Type', 'Business/Website', 'Status', 'Registered At', 'Last Login At', 'Last Login IP']);
 
             foreach ($users as $user) {
                 fputcsv($file, [
-                    $user->id,
                     $user->first_name,
                     $user->last_name,
                     $user->email,
