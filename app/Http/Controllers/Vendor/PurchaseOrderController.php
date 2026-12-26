@@ -50,6 +50,24 @@ class PurchaseOrderController extends Controller
             $query->whereDate('order_date', '<=', $request->input('date_to'));
         }
 
+        // Filter unclosed orders since last End of Day closing (for POS Completed drawer)
+        if ($request->boolean('unclosed_only', false) && \Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')) {
+            $biz = $this->activeBusiness($request);
+            if ($biz && $biz->id) {
+                $lastClosingAt = DB::table('pos_end_of_day_closings')
+                    ->where('business_id', (string) $biz->id)
+                    ->orderByDesc('created_at')
+                    ->value('created_at');
+                if ($lastClosingAt) {
+                    $query->where('created_at', '>', $lastClosingAt);
+                }
+            }
+        }
+
+        if ($request->boolean('exclude_zero_total', false)) {
+            $query->where('grand_total', '>', 0);
+        }
+
         // Search by order_no, supplier name, or created_by_name
         if ($request->filled('search')) {
             $search = trim((string) $request->input('search'));

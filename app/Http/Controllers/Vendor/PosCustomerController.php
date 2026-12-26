@@ -104,15 +104,22 @@ class PosCustomerController extends Controller
         $query = clone $baseQuery;
         if ($search !== '') {
             $like = '%' . $search . '%';
-            if ($searchBy === 'phone') {
+            if ($searchBy === 'all') {
                 $query->where(function ($q) use ($like) {
-                    $q->where('mobile_number', 'like', $like)
-                      ->orWhereRaw("CONCAT(COALESCE(mobile_code, ''), ' ', COALESCE(mobile_number, '')) LIKE ?", [$like]);
+                    $q->where('full_name', 'ilike', $like)
+                      ->orWhere('email', 'ilike', $like)
+                      ->orWhere('mobile_number', 'ilike', $like)
+                      ->orWhereRaw("CONCAT(COALESCE(mobile_code, ''), ' ', COALESCE(mobile_number, '')) ILIKE ?", [$like]);
+                });
+            } elseif ($searchBy === 'phone') {
+                $query->where(function ($q) use ($like) {
+                    $q->where('mobile_number', 'ilike', $like)
+                      ->orWhereRaw("CONCAT(COALESCE(mobile_code, ''), ' ', COALESCE(mobile_number, '')) ILIKE ?", [$like]);
                 });
             } elseif ($searchBy === 'id_number') {
-                $query->where('id_number', 'like', $like);
+                $query->where('id_number', 'ilike', $like);
             } else {
-                $query->where('full_name', 'like', $like);
+                $query->where('full_name', 'ilike', $like);
             }
         }
 
@@ -1251,6 +1258,137 @@ class PosCustomerController extends Controller
             'status' => true,
             'message' => 'Last payment deleted successfully.',
             'data' => ['current_balance' => $updated['current_balance']],
+        ]);
+    }
+
+    public function customerPayments(Request $request)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Business not found.'], 404);
+        }
+
+        $lastClosing = null;
+        if (Schema::hasTable('pos_end_of_day_closings')) {
+            $lastClosing = DB::table('pos_end_of_day_closings')
+                ->where('business_id', (string) $business->id)
+                ->orderByDesc('created_at')
+                ->first();
+        }
+
+        $rows = [];
+
+        // 1. Order-tied customer payments (completed orders with customer & paid > 0 in current closing)
+        $ordersQuery = PosOrder::with(['items', 'customer'])
+            ->where('business_id', $business->id)
+            ->where('is_deleted', false)
+            ->where('status', 'completed')
+            ->whereRaw('(COALESCE(cash_paid, 0) + COALESCE(card_paid, 0) + COALESCE(bank_paid, 0)) > 0')
+            ->where(function ($q) {
+                $q->whereNotNull('customer_id')
+                  ->orWhere(function ($q2) {
+                      $q2->whereNotNull('customer_name')
+                         ->whereRaw("TRIM(customer_name) != ''")
+                         ->whereRaw("LOWER(TRIM(customer_name)) != 'walk-in'");
+                  });
+            });
+
+        if ($lastClosing && !empty($lastClosing->created_at)) {
+            $ordersQuery->whereRaw('COALESCE(completed_at, updated_at, created_at) > ?', [
+                $lastClosing->created_at,
+            ]);
+        }
+
+        $orders = $ordersQuery->get();
+        PosCartController::attachCustomerBalanceSnapshots($orders, (string) $business->id);
+
+        foreach ($orders as $ord) {
+            $cashPaid = round((float) ($ord->cash_paid ?? 0), 2);
+            $cardPaid = round((float) ($ord->card_paid ?? 0), 2);
+            $bankPaid = round((float) ($ord->bank_paid ?? 0), 2);
+
+            $methods = [];
+            if ($cardPaid > 0) $methods[] = ['method' => 'Card', 'amount' => $cardPaid, 'desc' => 'Payment by card', 'seq' => 3];
+            if ($bankPaid > 0) $methods[] = ['method' => 'Bank', 'amount' => $bankPaid, 'desc' => 'Payment by bank', 'seq' => 2];
+            if ($cashPaid > 0) $methods[] = ['method' => 'Cash', 'amount' => $cashPaid, 'desc' => 'Payment By cash', 'seq' => 1];
+
+            $customerName = $ord->customer_name ?: optional($ord->customer)->full_name ?: 'Customer';
+            $createdBy = $ord->created_by_name ?: $ord->served_by_name ?: ($business->name ?? '-');
+            $txAt = $ord->completed_at ?? $ord->updated_at ?? $ord->created_at;
+            $ts = $txAt ? (strtotime((string) $txAt) ?: 0) : 0;
+            $isMulti = count($methods) > 1;
+
+            foreach ($methods as $m) {
+                $rows[] = [
+                    'id' => "order-{$m['method']}-{$ord->id}",
+                    'order_id' => $ord->id,
+                    'order_no' => $ord->order_no,
+                    'order' => $ord,
+                    'customer_id' => $ord->customer_id,
+                    'customer_name' => $customerName,
+                    'payment_method' => $m['method'],
+                    'amount' => $m['amount'],
+                    'description' => $isMulti ? $m['desc'] : '-',
+                    'created_by_name' => $createdBy,
+                    'transaction_date' => $txAt,
+                    'is_manual_payment' => false,
+                    'manual_entry_id' => null,
+                    '_sort_ts' => $ts,
+                    '_sort_seq' => $m['seq'],
+                ];
+            }
+        }
+
+        // 2. Manual customer payments (not tied to an order)
+        if (Schema::hasTable('pos_customer_ledger_entries')) {
+            $manualQuery = DB::table('pos_customer_ledger_entries as cle')
+                ->leftJoin('pos_customers as pc', 'pc.id', '=', 'cle.customer_id')
+                ->where('cle.business_id', $business->id)
+                ->where('cle.entry_type', 'payment')
+                ->where('cle.is_deleted', false)
+                ->where('cle.amount', '>', 0)
+                ->select('cle.*', 'pc.full_name as customer_full_name');
+
+            if ($lastClosing && !empty($lastClosing->created_at)) {
+                $manualQuery->where('cle.created_at', '>', $lastClosing->created_at);
+            }
+
+            $manualRows = $manualQuery->get();
+            foreach ($manualRows as $mr) {
+                $txAt = $mr->created_at ?: $mr->transaction_date;
+                $ts = $txAt ? (strtotime((string) $txAt) ?: 0) : 0;
+                $method = ucfirst(strtolower((string) ($mr->payment_type ?: 'Cash')));
+                $rows[] = [
+                    'id' => "manual-{$mr->id}",
+                    'order_id' => null,
+                    'order_no' => null,
+                    'order' => null,
+                    'customer_id' => $mr->customer_id,
+                    'customer_name' => $mr->customer_full_name ?: 'Customer',
+                    'payment_method' => $method,
+                    'amount' => round((float) $mr->amount, 2),
+                    'description' => $mr->description ? (string) $mr->description : '-',
+                    'created_by_name' => $business->name ?? '-',
+                    'transaction_date' => $txAt,
+                    'raw_transaction_date' => $mr->transaction_date,
+                    'is_manual_payment' => true,
+                    'manual_entry_id' => $mr->id,
+                    '_sort_ts' => $ts,
+                    '_sort_seq' => 10,
+                ];
+            }
+        }
+
+        usort($rows, function ($a, $b) {
+            if ($a['_sort_ts'] !== $b['_sort_ts']) {
+                return $b['_sort_ts'] <=> $a['_sort_ts'];
+            }
+            return $b['_sort_seq'] <=> $a['_sort_seq'];
+        });
+
+        return response()->json([
+            'status' => true,
+            'data' => $rows,
         ]);
     }
 }
