@@ -173,6 +173,8 @@ class SupplierLedgerController extends Controller
         $dateFrom = $request->input('date_from');
         $dateTo = $request->input('date_to');
         $onlyPo = $request->boolean('only_po', false);
+        $onlyPayments = $request->boolean('only_payments', false);
+        $unclosedOnly = $request->boolean('unclosed_only', false);
         $search = trim($request->input('search', ''));
 
         $query = $this->scopeTenantBusiness(
@@ -181,6 +183,19 @@ class SupplierLedgerController extends Controller
             'supplier_ledgers',
             $request
         )->with(['supplier']);
+
+        if ($unclosedOnly && \Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')) {
+            $biz = $this->activeBusiness($request);
+            if ($biz && $biz->id) {
+                $lastClosingAt = DB::table('pos_end_of_day_closings')
+                    ->where('business_id', (string) $biz->id)
+                    ->orderByDesc('created_at')
+                    ->value('created_at');
+                if ($lastClosingAt) {
+                    $query->where('created_at', '>', $lastClosingAt);
+                }
+            }
+        }
 
         if (!empty($supplierId) && $supplierId !== 'all') {
             $query->where('supplier_id', $supplierId);
@@ -192,6 +207,9 @@ class SupplierLedgerController extends Controller
 
         if ($onlyPo) {
             $query->where('transaction_type', 'purchase_order');
+        } elseif ($onlyPayments) {
+            $query->where('transaction_type', 'payment')
+                  ->where('payment_amount', '>', 0);
         }
 
         if (!empty($dateFrom)) {
@@ -487,6 +505,9 @@ class SupplierLedgerController extends Controller
                 'balance' => $newBalance,
                 'transaction_date' => $request->transaction_date,
                 'payment_type' => $request->payment_type,
+                'use_pos_balance' => $request->has('use_pos_balance')
+                    ? $request->boolean('use_pos_balance')
+                    : $payment->use_pos_balance,
                 'description' => $request->description,
             ]);
 

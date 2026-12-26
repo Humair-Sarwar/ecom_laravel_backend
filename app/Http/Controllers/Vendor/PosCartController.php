@@ -11,6 +11,7 @@ use App\Models\Product;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 
 class PosCartController extends Controller
 {
@@ -749,6 +750,26 @@ class PosCartController extends Controller
             $cart->completed_at = now();
             $this->deductPurchaseOrderStock($cart);
         }
+
+        $initialRemark = trim((string) $request->input('remarks', ''));
+        $initialPaid = round((float) ($cart->cash_paid ?? 0) + (float) ($cart->card_paid ?? 0) + (float) ($cart->bank_paid ?? 0), 2);
+        if ($initialPaid > 0 || $initialRemark !== '') {
+            if (!\Illuminate\Support\Facades\Schema::hasColumn('pos_orders', 'payment_logs')) {
+                DB::statement('ALTER TABLE pos_orders ADD COLUMN IF NOT EXISTS payment_logs JSONB NULL');
+            }
+            $existingLogs = is_array($cart->payment_logs ?? null) ? $cart->payment_logs : [];
+            $existingLogs[] = [
+                'id' => (string) Str::uuid(),
+                'date' => now()->toIso8601String(),
+                'cash_paid' => round((float) ($cart->cash_paid ?? 0), 2),
+                'card_paid' => round((float) ($cart->card_paid ?? 0), 2),
+                'bank_paid' => round((float) ($cart->bank_paid ?? 0), 2),
+                'amount' => $initialPaid,
+                'remarks' => $initialRemark,
+            ];
+            $cart->payment_logs = $existingLogs;
+        }
+
         $cart->save();
 
         return response()->json([
@@ -785,6 +806,9 @@ class PosCartController extends Controller
         $processStageId = trim((string) $request->query('process_stage_id', ''));
         $orderTypeId = trim((string) $request->query('order_type_id', ''));
         $orderTypeIdsRaw = trim((string) $request->query('order_type_ids', ''));
+        $transactionType = strtolower(trim((string) $request->query('transaction_type', '')));
+        $dateFrom = trim((string) $request->query('date_from', ''));
+        $dateTo = trim((string) $request->query('date_to', ''));
         $page = max(1, (int) $request->query('page', 1));
         $perPage = min(100, max(5, (int) $request->query('per_page', 10)));
 
@@ -822,6 +846,10 @@ class PosCartController extends Controller
                     $baseQuery->whereRaw('COALESCE(completed_at, updated_at, created_at) > ?', [$lastClosingAt]);
                 }
             }
+        }
+
+        if ($request->boolean('credit_only', false)) {
+            $baseQuery->where('balance_amount', '>', 0);
         } else {
             $baseQuery->whereIn('status', ['cart', 'pending', 'in_progress', 'completed']);
         }
@@ -888,16 +916,37 @@ class PosCartController extends Controller
                 $query->whereIn('order_type_id', $ids);
             }
         }
+        if ($transactionType !== '') {
+            $query->where('transaction_type', $transactionType);
+        }
+        if ($dateFrom !== '') {
+            $query->whereRaw('DATE(COALESCE(completed_at, updated_at, created_at)) >= ?', [$dateFrom]);
+        }
+        if ($dateTo !== '') {
+            $query->whereRaw('DATE(COALESCE(completed_at, updated_at, created_at)) <= ?', [$dateTo]);
+        }
 
-        $summaryRow = (clone $query)->selectRaw('
-            COALESCE(SUM(total_amount), 0) as total,
-            COALESCE(SUM(paid_amount), 0) as received,
-            COALESCE(SUM(cash_paid), 0) as cash,
-            COALESCE(SUM(card_paid), 0) as card,
-            COALESCE(SUM(bank_paid), 0) as bank,
-            COALESCE(SUM(GREATEST(balance_amount, 0)), 0) as balance,
-            COALESCE(SUM(discount_amount + COALESCE(order_discount_amount, 0)), 0) as discount
-        ')->first();
+        if ($transactionType === 'return') {
+            $summaryRow = (clone $query)->selectRaw('
+                COALESCE(SUM(total_amount), 0) as total,
+                COALESCE(SUM(paid_amount), 0) as received,
+                COALESCE(SUM(cash_paid), 0) as cash,
+                COALESCE(SUM(card_paid), 0) as card,
+                COALESCE(SUM(bank_paid), 0) as bank,
+                0 as balance,
+                COALESCE(SUM(discount_amount + COALESCE(order_discount_amount, 0)), 0) as discount
+            ')->first();
+        } else {
+            $summaryRow = (clone $query)->selectRaw("
+                COALESCE(SUM(CASE WHEN transaction_type = 'return' THEN 0 ELSE LEAST(total_amount, paid_amount + GREATEST(balance_amount, 0)) END), 0) as total,
+                COALESCE(SUM(CASE WHEN transaction_type = 'return' THEN 0 ELSE paid_amount END), 0) as received,
+                COALESCE(SUM(CASE WHEN transaction_type = 'return' THEN 0 ELSE cash_paid END), 0) as cash,
+                COALESCE(SUM(CASE WHEN transaction_type = 'return' THEN 0 ELSE card_paid END), 0) as card,
+                COALESCE(SUM(CASE WHEN transaction_type = 'return' THEN 0 ELSE bank_paid END), 0) as bank,
+                COALESCE(SUM(CASE WHEN transaction_type = 'return' THEN 0 ELSE GREATEST(balance_amount, 0) END), 0) as balance,
+                COALESCE(SUM(CASE WHEN transaction_type = 'return' THEN 0 ELSE discount_amount + COALESCE(order_discount_amount, 0) END), 0) as discount
+            ")->first();
+        }
 
         $lastClosingAt = \Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')
             ? DB::table('pos_end_of_day_closings')
@@ -906,7 +955,9 @@ class PosCartController extends Controller
             : null;
         $lastClosingTs = $lastClosingAt ? strtotime((string) $lastClosingAt) : null;
 
-        $paginator = $query->orderBy('updated_at', 'desc')->paginate($perPage, ['*'], 'page', $page);
+        $paginator = $status === 'completed'
+            ? $query->orderByRaw('COALESCE(completed_at, updated_at, created_at) DESC')->paginate($perPage, ['*'], 'page', $page)
+            : $query->orderBy('updated_at', 'desc')->paginate($perPage, ['*'], 'page', $page);
         $customerBalanceSnapshots = [];
         $hasLedgerTable = \Illuminate\Support\Facades\Schema::hasTable('pos_customer_ledger_entries');
 
@@ -924,74 +975,11 @@ class PosCartController extends Controller
                 strtotime((string) $orderRefTime) <= $lastClosingTs
             );
 
-            if ($o->status === 'completed' && $o->customer && $o->customer->manage_balance) {
-                $cid = (string) $o->customer->id;
-                if (!isset($customerBalanceSnapshots[$cid])) {
-                    $custOrders = PosOrder::where('business_id', $business->id)
-                        ->where('is_deleted', false)
-                        ->where('status', 'completed')
-                        ->where('customer_id', $cid)
-                        ->get(['id', 'total_amount', 'paid_amount', 'completed_at', 'updated_at', 'created_at']);
-
-                    $timeline = [];
-                    foreach ($custOrders as $co) {
-                        $t = (string) ($co->completed_at ?: $co->updated_at ?: $co->created_at);
-                        $timeline[] = [
-                            'kind' => 'order',
-                            'order_id' => (string) $co->id,
-                            'delta' => round((float) ($co->total_amount ?? 0) - (float) ($co->paid_amount ?? 0), 2),
-                            'ts' => strtotime($t) ?: 0,
-                            'seq' => 0,
-                        ];
-                    }
-
-                    if ($hasLedgerTable) {
-                        $manualRows = DB::table('pos_customer_ledger_entries')
-                            ->where('business_id', $business->id)
-                            ->where('customer_id', $cid)
-                            ->where('is_deleted', false)
-                            ->orderBy('created_at', 'asc')
-                            ->get(['entry_type', 'amount', 'transaction_date', 'created_at']);
-
-                        foreach ($manualRows as $idx => $mr) {
-                            $ca = (string) ($mr->created_at ?: now()->toDateTimeString());
-                            $cd = date('Y-m-d', strtotime($ca) ?: time());
-                            $td = !empty($mr->transaction_date) ? (string) $mr->transaction_date : $cd;
-                            $tsStr = $td === $cd ? $ca : ($td . ' ' . date('H:i:s', strtotime($ca) ?: time()));
-                            $amt = round((float) ($mr->amount ?? 0), 2);
-                            $timeline[] = [
-                                'kind' => 'manual',
-                                'order_id' => null,
-                                'delta' => $mr->entry_type === 'balance' ? $amt : -$amt,
-                                'ts' => strtotime($tsStr) ?: 0,
-                                'seq' => 10 + $idx,
-                            ];
-                        }
-                    }
-
-                    usort($timeline, fn ($a, $b) => $a['ts'] === $b['ts'] ? ($a['seq'] <=> $b['seq']) : ($a['ts'] <=> $b['ts']));
-
-                    $run = 0.0;
-                    $map = [];
-                    foreach ($timeline as $ev) {
-                        $prev = $run;
-                        $run = round($run + $ev['delta'], 2);
-                        if ($ev['kind'] === 'order' && $ev['order_id']) {
-                            $map[$ev['order_id']] = ['prev' => $prev, 'new' => $run];
-                        }
-                    }
-                    $customerBalanceSnapshots[$cid] = $map;
-                }
-
-                $snap = $customerBalanceSnapshots[$cid][(string) $o->id] ?? null;
-                if ($snap) {
-                    $o->setAttribute('previous_balance', $snap['prev']);
-                    $o->setAttribute('new_balance', $snap['new']);
-                }
-            }
-
             return $o;
         })->values();
+
+        self::attachCustomerBalanceSnapshots($orders, (string) $business->id);
+        self::attachOrderItemStock($orders);
 
         return response()->json([
             'status' => true,
@@ -1042,6 +1030,16 @@ class PosCartController extends Controller
         if (!\Illuminate\Support\Facades\Schema::hasColumn('pos_orders', 'documents')) {
             \Illuminate\Support\Facades\Schema::table('pos_orders', function ($table) {
                 $table->json('documents')->nullable();
+            });
+        }
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('pos_orders', 'in_store_payment')) {
+            \Illuminate\Support\Facades\Schema::table('pos_orders', function ($table) {
+                $table->boolean('in_store_payment')->default(true);
+            });
+        }
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('pos_orders', 'parent_order_id')) {
+            \Illuminate\Support\Facades\Schema::table('pos_orders', function ($table) {
+                $table->string('parent_order_id', 64)->nullable();
             });
         }
     }
@@ -1104,12 +1102,14 @@ class PosCartController extends Controller
             return response()->json(['status' => false, 'message' => 'Active business not found.'], 404);
         }
 
+        $this->ensureOrderOriginStatusColumn();
+
         $receiptNo = trim((string) $request->query('receipt_no', ''));
         if ($receiptNo === '') {
             return response()->json(['status' => false, 'message' => 'Please enter a receipt number.'], 422);
         }
 
-        $order = PosOrder::with('items')
+        $order = PosOrder::with(['items', 'customer'])
             ->where('business_id', $business->id)
             ->where('is_deleted', false)
             ->where('status', 'completed')
@@ -1119,6 +1119,16 @@ class PosCartController extends Controller
         if (!$order) {
             return response()->json(['status' => false, 'message' => 'No completed receipt found for this order number.'], 404);
         }
+
+        $returnOrders = PosOrder::with(['items', 'customer'])
+            ->where('business_id', $business->id)
+            ->where('is_deleted', false)
+            ->where('transaction_type', 'return')
+            ->where('parent_order_id', $order->id)
+            ->orderBy('created_at', 'desc')
+            ->get();
+
+        $order->setAttribute('return_orders', $returnOrders);
 
         return response()->json([
             'status' => true,
@@ -1336,6 +1346,10 @@ class PosCartController extends Controller
             'cash_paid' => 'nullable|numeric|min:0',
             'card_paid' => 'nullable|numeric|min:0',
             'bank_paid' => 'nullable|numeric|min:0',
+            'order_discount_amount' => 'nullable|numeric|min:0',
+            'order_discount_type' => 'nullable|in:flat,percent',
+            'remarks' => 'nullable|string|max:500',
+            'delete_log_id' => 'nullable|string',
         ]);
 
         if ($validator->fails()) {
@@ -1363,32 +1377,885 @@ class PosCartController extends Controller
             }
         }
 
-        $cash = round((float) $request->input('cash_paid', 0), 2);
-        $card = round((float) $request->input('card_paid', 0), 2);
-        $bank = round((float) $request->input('bank_paid', 0), 2);
-        $received = round($cash + $card + $bank, 2);
-        $saleTotal = max(0.0, round((float) ($order->total_amount ?? 0), 2));
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('pos_orders', 'payment_logs')) {
+            DB::statement('ALTER TABLE pos_orders ADD COLUMN IF NOT EXISTS payment_logs JSONB NULL');
+        }
 
-        if ($received > $saleTotal + 0.001) {
+        $txResult = DB::transaction(function () use ($request, $order) {
+            if ($request->has('items') && is_array($request->input('items'))) {
+                foreach ($request->input('items') as $itData) {
+                    $itemId = $itData['id'] ?? null;
+                    if (!$itemId) {
+                        continue;
+                    }
+                    $orderItem = $order->items()->where('id', $itemId)->first();
+                    if ($orderItem) {
+                        $oldQty = max(1, (int) ($orderItem->qty ?? 1));
+                        $q = max(1, (int) ($itData['qty'] ?? $oldQty));
+                        $qtyDiff = $q - $oldQty;
+                        if ($qtyDiff !== 0) {
+                            $stockErr = $this->adjustProductStock(
+                                $orderItem->product_id,
+                                $orderItem->variation_id,
+                                -$qtyDiff,
+                                (string) ($orderItem->transaction_type ?? 'sale')
+                            );
+                            if ($stockErr !== null) {
+                                return ['error' => $stockErr];
+                            }
+                        }
+
+                        $p = max(0.0, round((float) ($itData['unit_price'] ?? $orderItem->unit_price ?? 0), 2));
+                        $d = max(0.0, round((float) ($itData['discount_amount'] ?? $itData['discount'] ?? $orderItem->discount_amount ?? 0), 2));
+                        $lt = max(0.0, round((float) ($itData['line_total'] ?? max(0, $p * $q - $d)), 2));
+                        $orderItem->qty = $q;
+                        $orderItem->unit_price = $p;
+                        $orderItem->discount_amount = $d;
+                        $orderItem->line_total = $lt;
+                        $orderItem->save();
+                    }
+                }
+                $order->load('items');
+                $newSub = 0.0;
+                $newItemDisc = 0.0;
+                foreach ($order->items as $oi) {
+                    $newSub += round((float) ($oi->unit_price ?? 0) * (int) ($oi->qty ?? 1), 2);
+                    $newItemDisc += round((float) ($oi->discount_amount ?? 0), 2);
+                }
+                $order->subtotal = round($newSub, 2);
+                $order->discount_amount = round($newItemDisc, 2);
+                $order->total_amount = max(0.0, round($newSub - $newItemDisc - (float) ($order->order_discount_amount ?? 0), 2));
+            }
+
+            if ($request->has('order_discount_amount')) {
+                $netAfterItemDisc = max(0.0, round((float) ($order->subtotal ?? 0) - (float) ($order->discount_amount ?? 0), 2));
+                $newOrderDisc = min($netAfterItemDisc, max(0.0, round((float) $request->input('order_discount_amount', 0), 2)));
+                $order->order_discount_amount = $newOrderDisc;
+                $order->total_amount = max(0.0, round($netAfterItemDisc - $newOrderDisc, 2));
+            }
+
+            $oldCash = round((float) ($order->cash_paid ?? 0), 2);
+            $oldCard = round((float) ($order->card_paid ?? 0), 2);
+            $oldBank = round((float) ($order->bank_paid ?? 0), 2);
+            $oldTotal = round($oldCash + $oldCard + $oldBank, 2);
+
+            $logs = is_array($order->payment_logs ?? null) ? $order->payment_logs : [];
+            if (empty($logs) && $oldTotal > 0) {
+                $seedDate = $order->completed_at ?: $order->updated_at ?: $order->created_at ?: now();
+                $logs[] = [
+                    'id' => (string) Str::uuid(),
+                    'date' => is_object($seedDate) && method_exists($seedDate, 'toIso8601String')
+                        ? $seedDate->toIso8601String()
+                        : (string) $seedDate,
+                    'cash_paid' => $oldCash,
+                    'card_paid' => $oldCard,
+                    'bank_paid' => $oldBank,
+                    'amount' => $oldTotal,
+                    'remarks' => '',
+                ];
+            }
+
+            $deleteLogId = trim((string) $request->input('delete_log_id', ''));
+            if ($deleteLogId !== '') {
+                $logs = array_values(array_filter($logs, fn ($entry) => (string) ($entry['id'] ?? '') !== $deleteLogId));
+                $cash = 0.0;
+                $card = 0.0;
+                $bank = 0.0;
+                foreach ($logs as $entry) {
+                    $cash += (float) ($entry['cash_paid'] ?? 0);
+                    $card += (float) ($entry['card_paid'] ?? 0);
+                    $bank += (float) ($entry['bank_paid'] ?? 0);
+                }
+                $cash = round($cash, 2);
+                $card = round($card, 2);
+                $bank = round($bank, 2);
+                $received = round($cash + $card + $bank, 2);
+            } else {
+                $cash = round((float) $request->input('cash_paid', 0), 2);
+                $card = round((float) $request->input('card_paid', 0), 2);
+                $bank = round((float) $request->input('bank_paid', 0), 2);
+                $received = round($cash + $card + $bank, 2);
+
+                $addedCash = max(0.0, round($cash - $oldCash, 2));
+                $addedCard = max(0.0, round($card - $oldCard, 2));
+                $addedBank = max(0.0, round($bank - $oldBank, 2));
+                $addedTotal = round($addedCash + $addedCard + $addedBank, 2);
+                $remarks = trim((string) $request->input('remarks', ''));
+
+                if ($addedTotal > 0) {
+                    $logs[] = [
+                        'id' => (string) Str::uuid(),
+                        'date' => now()->toIso8601String(),
+                        'cash_paid' => $addedCash,
+                        'card_paid' => $addedCard,
+                        'bank_paid' => $addedBank,
+                        'amount' => $addedTotal,
+                        'remarks' => $remarks,
+                    ];
+                }
+            }
+
+            $saleTotal = max(0.0, round((float) ($order->total_amount ?? 0), 2));
+
+            if ($received > $saleTotal + 0.001) {
+                return ['error' => 'Total payment cannot exceed the sale total.'];
+            }
+
+            $order->cash_paid = $cash;
+            $order->card_paid = $card;
+            $order->bank_paid = $bank;
+            $order->paid_amount = $received;
+            $order->balance_amount = max(0.0, round($saleTotal - $received, 2));
+            $order->change_amount = 0.0;
+            $order->payment_logs = $logs;
+            $order->save();
+
+            return ['error' => null];
+        });
+
+        if (!empty($txResult['error'])) {
             return response()->json([
                 'status' => false,
-                'message' => 'Total payment cannot exceed the sale total.',
+                'message' => $txResult['error'],
             ], 422);
         }
 
-        $order->cash_paid = $cash;
-        $order->card_paid = $card;
-        $order->bank_paid = $bank;
-        $order->paid_amount = $received;
-        $order->balance_amount = max(0.0, round($saleTotal - $received, 2));
-        $order->change_amount = 0.0;
-        $order->save();
+        $freshOrder = $order->fresh(['items', 'customer']);
+        self::attachOrderItemStock(collect([$freshOrder]));
 
         return response()->json([
             'status' => true,
             'message' => 'Payment updated successfully.',
-            'data' => $order->fresh('items'),
+            'data' => $freshOrder,
         ]);
+    }
+
+    public function addItemsToOrder(Request $request, $id)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Active business not found.'], 404);
+        }
+
+        $validator = Validator::make($request->all(), [
+            'items' => 'required|array|min:1',
+            'items.*.product_id' => 'required',
+            'items.*.qty' => 'required|integer|min:1',
+            'items.*.unit_price' => 'required|numeric|min:0',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json(['status' => false, 'message' => $validator->errors()->first()], 422);
+        }
+
+        $order = PosOrder::where('business_id', $business->id)
+            ->where('is_deleted', false)
+            ->find($id);
+
+        if (!$order) {
+            return response()->json(['status' => false, 'message' => 'Order not found.'], 404);
+        }
+
+        if (\Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')) {
+            $lastClosingAt = DB::table('pos_end_of_day_closings')
+                ->where('business_id', $business->id)
+                ->max('created_at');
+            $orderRefTime = $order->completed_at ?: $order->updated_at ?: $order->created_at;
+            if ($lastClosingAt && $orderRefTime && strtotime((string) $orderRefTime) <= strtotime((string) $lastClosingAt)) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Items cannot be added after daily closing has been submitted.',
+                ], 422);
+            }
+        }
+
+        if (!\Illuminate\Support\Facades\Schema::hasColumn('pos_orders', 'payment_logs')) {
+            DB::statement('ALTER TABLE pos_orders ADD COLUMN IF NOT EXISTS payment_logs JSONB NULL');
+        }
+
+        $txResult = DB::transaction(function () use ($request, $order) {
+            foreach ($request->input('items', []) as $itData) {
+                $txType = in_array($itData['transaction_type'] ?? 'sale', ['sale', 'return', 'trade_in', 'replace'], true)
+                    ? $itData['transaction_type']
+                    : 'sale';
+                $qty = max(1, (int) ($itData['qty'] ?? 1));
+                $unitPrice = max(0.0, round((float) ($itData['unit_price'] ?? 0), 2));
+                $discount = max(0.0, round((float) ($itData['discount_amount'] ?? 0), 2));
+                $gross = round($unitPrice * $qty, 2);
+                $discount = min($gross, $discount);
+                $lineTotal = max(0.0, round($gross - $discount, 2));
+
+                $productId = $itData['product_id'] ?? null;
+                $variationId = $itData['variation_id'] ?? null;
+
+                if ($txType === 'sale' || $txType === 'replace') {
+                    $stockErr = $this->adjustProductStock($productId, $variationId, -$qty, 'sale');
+                    if ($stockErr !== null) {
+                        return ['error' => $stockErr];
+                    }
+                } elseif ($txType === 'return') {
+                    $this->adjustProductStock($productId, $variationId, $qty, 'sale');
+                }
+
+                PosOrderItem::create([
+                    'pos_order_id' => $order->id,
+                    'product_id' => $productId,
+                    'variation_id' => $variationId,
+                    'transaction_type' => $txType,
+                    'product_name' => (string) ($itData['product_name'] ?? 'Item'),
+                    'sku' => $itData['sku'] ?? null,
+                    'qty' => $qty,
+                    'unit_price' => $unitPrice,
+                    'discount_amount' => $discount,
+                    'discount_type' => 'flat',
+                    'line_total' => $lineTotal,
+                    'imei_serial_no' => !empty($itData['imei_serial_no']) ? trim((string) $itData['imei_serial_no']) : null,
+                    'notes' => !empty($itData['notes']) ? trim((string) $itData['notes']) : null,
+                ]);
+            }
+
+            $this->recalculateMixedOrderTotals($order);
+
+            return ['error' => null];
+        });
+
+        if (!empty($txResult['error'])) {
+            return response()->json([
+                'status' => false,
+                'message' => $txResult['error'],
+            ], 422);
+        }
+
+        $freshOrder = $order->fresh(['items', 'customer']);
+        self::attachOrderItemStock(collect([$freshOrder]));
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Items added to order successfully.',
+            'data' => $freshOrder,
+        ]);
+    }
+
+    public function sendReceiptEmail(Request $request, $id)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Active business not found.'], 404);
+        }
+
+        $validator = Validator::make($request->all(), [
+            'email' => 'required|email|max:255',
+            'receipt_url' => 'nullable|string|max:1000',
+            'customer_id' => 'nullable|string',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json(['status' => false, 'message' => $validator->errors()->first()], 422);
+        }
+
+        $order = PosOrder::with(['items', 'customer'])
+            ->where('business_id', $business->id)
+            ->where('is_deleted', false)
+            ->find($id);
+
+        if (!$order) {
+            return response()->json(['status' => false, 'message' => 'Order not found.'], 404);
+        }
+
+        $toEmail = trim((string) $request->input('email'));
+        $receiptUrl = trim((string) $request->input('receipt_url', ''));
+        $bizName = $business->business_name ?? $business->name ?? 'Store';
+        $orderNo = $order->order_no ?: $order->id;
+        $totalFormatted = number_format((float) ($order->total_amount ?? 0), 2);
+        $paidFormatted = number_format((float) ($order->paid_amount ?? 0), 2);
+        $balanceFormatted = number_format((float) ($order->balance_amount ?? 0), 2);
+
+        $itemsHtml = '';
+        foreach ($order->items as $it) {
+            $name = e((string) ($it->product_name ?? 'Item'));
+            $qty = (int) ($it->qty ?? 1);
+            $lineTotal = number_format((float) ($it->line_total ?? 0), 2);
+            $itemsHtml .= "<tr><td style='padding:6px 0;border-bottom:1px solid #e2e8f0;'>{$name} x {$qty}</td><td style='padding:6px 0;border-bottom:1px solid #e2e8f0;text-align:right;'>{$lineTotal}</td></tr>";
+        }
+
+        $linkHtml = $receiptUrl !== ''
+            ? "<p style='margin-top:16px;'><a href='" . e($receiptUrl) . "' style='display:inline-block;padding:10px 18px;background:#0f172a;color:#ffffff;text-decoration:none;border-radius:8px;font-weight:600;'>View Full Receipt</a></p>"
+            : '';
+
+        $html = "
+            <div style='font-family:Segoe UI,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:12px;color:#0f172a;'>
+                <h2 style='margin:0 0 6px;'>" . e($bizName) . "</h2>
+                <p style='margin:0 0 16px;color:#64748b;font-size:13px;'>Receipt #" . e($orderNo) . "</p>
+                <table style='width:100%;border-collapse:collapse;font-size:13px;'>
+                    {$itemsHtml}
+                    <tr><td style='padding:8px 0;font-weight:700;'>Total</td><td style='padding:8px 0;text-align:right;font-weight:700;'>{$totalFormatted}</td></tr>
+                    <tr><td style='padding:4px 0;color:#475569;'>Paid</td><td style='padding:4px 0;text-align:right;'>{$paidFormatted}</td></tr>
+                    <tr><td style='padding:4px 0;color:#b91c1c;'>Balance</td><td style='padding:4px 0;text-align:right;color:#b91c1c;'>{$balanceFormatted}</td></tr>
+                </table>
+                {$linkHtml}
+                <p style='margin-top:18px;font-size:12px;color:#64748b;'>Thank you for your order!</p>
+            </div>
+        ";
+
+        try {
+            \Illuminate\Support\Facades\Mail::html($html, function ($message) use ($toEmail, $bizName, $orderNo) {
+                $message->to($toEmail)
+                    ->subject("Receipt #{$orderNo} - {$bizName}");
+            });
+        } catch (\Throwable $e) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Failed to send email: ' . $e->getMessage(),
+            ], 500);
+        }
+
+        return response()->json([
+            'status' => true,
+            'message' => "Receipt emailed to {$toEmail}.",
+        ]);
+    }
+
+    public function voidCreditOrder(Request $request, $id)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Active business not found.'], 404);
+        }
+
+        $validator = Validator::make($request->all(), [
+            'reason' => 'required|string|max:500',
+            'cash_refund' => 'nullable|numeric|min:0',
+            'card_refund' => 'nullable|numeric|min:0',
+            'bank_refund' => 'nullable|numeric|min:0',
+            'gift_card_refund' => 'nullable|numeric|min:0',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json(['status' => false, 'message' => $validator->errors()->first()], 422);
+        }
+
+        $order = PosOrder::with(['items', 'customer'])
+            ->where('business_id', $business->id)
+            ->where('is_deleted', false)
+            ->find($id);
+
+        if (!$order) {
+            return response()->json(['status' => false, 'message' => 'Order not found.'], 404);
+        }
+
+        if (\Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')) {
+            $lastClosingAt = DB::table('pos_end_of_day_closings')
+                ->where('business_id', $business->id)
+                ->max('created_at');
+            $orderRefTime = $order->completed_at ?: $order->updated_at ?: $order->created_at;
+            if ($lastClosingAt && $orderRefTime && strtotime((string) $orderRefTime) <= strtotime((string) $lastClosingAt)) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'A credit order cannot be voided after its daily closing has been submitted.',
+                ], 422);
+            }
+        }
+
+        $received = round((float) ($order->paid_amount ?? ((float) ($order->cash_paid ?? 0) + (float) ($order->card_paid ?? 0) + (float) ($order->bank_paid ?? 0))), 2);
+        $cashRefund = round((float) $request->input('cash_refund', 0), 2);
+        $cardRefund = round((float) $request->input('card_refund', 0), 2);
+        $bankRefund = round((float) $request->input('bank_refund', 0), 2);
+        $giftCardRefund = round((float) $request->input('gift_card_refund', 0), 2);
+        $refundSum = round($cashRefund + $cardRefund + $bankRefund + $giftCardRefund, 2);
+
+        if ($received > 0 && abs($refundSum - $received) > 0.01) {
+            return response()->json([
+                'status' => false,
+                'message' => 'Refund breakdown must equal the total amount received.',
+            ], 422);
+        }
+
+        $reason = trim((string) $request->input('reason'));
+        $user = $request->user();
+        $staffName = $this->resolveUserName($user, $business);
+
+        $returnOrder = DB::transaction(function () use ($order, $business, $received, $cashRefund, $cardRefund, $bankRefund, $reason, $user, $staffName) {
+            foreach ($order->items as $item) {
+                $qty = max(1, (int) ($item->qty ?? 1));
+                $txType = (string) ($item->transaction_type ?? 'sale');
+                if ($txType === 'sale' || $txType === 'replace') {
+                    $this->adjustProductStock($item->product_id, $item->variation_id, $qty, 'sale');
+                    $this->restorePurchaseOrderStock($item->product_id, $item->variation_id, $qty, $item->imei_serial_no);
+                } elseif ($txType === 'return') {
+                    $this->adjustProductStock($item->product_id, $item->variation_id, -$qty, 'sale');
+                }
+            }
+
+            $origTotal = round((float) ($order->total_amount ?? 0), 2);
+            $createdReturn = PosOrder::create([
+                'business_id' => $business->id,
+                'parent_order_id' => $order->id,
+                'order_no' => $this->generateOrderNo($business),
+                'status' => 'completed',
+                'origin_status' => 'completed',
+                'transaction_type' => 'return',
+                'customer_id' => $order->customer_id,
+                'customer_name' => $order->customer_name,
+                'customer_phone' => $order->customer_phone,
+                'subtotal' => $origTotal,
+                'discount_amount' => 0,
+                'order_discount_amount' => 0,
+                'tax_amount' => 0,
+                'total_amount' => $origTotal,
+                'paid_amount' => $received,
+                'balance_amount' => 0,
+                'cash_paid' => $cashRefund,
+                'card_paid' => $cardRefund,
+                'bank_paid' => $bankRefund,
+                'change_amount' => 0,
+                'notes' => "Void credit order #{$order->order_no}: {$reason}",
+                'created_by' => $user?->id,
+                'created_by_name' => $staffName,
+                'served_by' => $user?->id,
+                'served_by_name' => $staffName,
+                'completed_at' => now(),
+                'is_deleted' => false,
+            ]);
+
+            if ($order->items->isNotEmpty()) {
+                foreach ($order->items as $item) {
+                    PosOrderItem::create([
+                        'pos_order_id' => $createdReturn->id,
+                        'product_id' => $item->product_id,
+                        'variation_id' => $item->variation_id,
+                        'transaction_type' => 'return',
+                        'product_name' => $item->product_name,
+                        'sku' => $item->sku,
+                        'qty' => max(1, (int) ($item->qty ?? 1)),
+                        'unit_price' => (float) ($item->unit_price ?? 0),
+                        'discount_amount' => (float) ($item->discount_amount ?? 0),
+                        'discount_type' => $item->discount_type ?? 'flat',
+                        'line_total' => (float) ($item->line_total ?? 0),
+                        'imei_serial_no' => $item->imei_serial_no,
+                        'notes' => $reason,
+                    ]);
+                }
+            } else {
+                PosOrderItem::create([
+                    'pos_order_id' => $createdReturn->id,
+                    'product_id' => null,
+                    'variation_id' => null,
+                    'transaction_type' => 'return',
+                    'product_name' => "Void credit order #{$order->order_no}",
+                    'sku' => null,
+                    'qty' => 1,
+                    'unit_price' => $origTotal,
+                    'discount_amount' => 0,
+                    'discount_type' => 'flat',
+                    'line_total' => $origTotal,
+                    'notes' => $reason,
+                ]);
+            }
+
+            $order->balance_amount = 0;
+            $order->notes = trim(($order->notes ? $order->notes . "\n" : '') . "Voided: {$reason}");
+            $order->save();
+
+            return $createdReturn;
+        });
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Credit order voided successfully.',
+            'data' => [
+                'voided_order_id' => $order->id,
+                'return_order' => $returnOrder,
+            ],
+        ]);
+    }
+
+    public function toggleReturnInStorePayment(Request $request, $id)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Active business not found.'], 404);
+        }
+
+        $this->ensureOrderOriginStatusColumn();
+
+        $order = PosOrder::where('business_id', $business->id)
+            ->where('is_deleted', false)
+            ->find($id);
+
+        if (!$order) {
+            return response()->json(['status' => false, 'message' => 'Order not found.'], 404);
+        }
+
+        $nextValue = $request->has('in_store_payment')
+            ? filter_var($request->input('in_store_payment'), FILTER_VALIDATE_BOOLEAN)
+            : !((bool) ($order->in_store_payment ?? true));
+
+        $order->timestamps = false;
+        $order->in_store_payment = $nextValue;
+        $order->save();
+
+        return response()->json([
+            'status' => true,
+            'message' => $nextValue
+                ? 'In-store payment deduction enabled.'
+                : 'In-store payment deduction removed.',
+            'data' => [
+                'id' => $order->id,
+                'in_store_payment' => (bool) $order->in_store_payment,
+            ],
+        ]);
+    }
+
+    public function createReturnOrder(Request $request, $id)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Active business not found.'], 404);
+        }
+
+        $this->ensureOrderOriginStatusColumn();
+
+        $order = PosOrder::with(['items', 'customer'])
+            ->where('business_id', $business->id)
+            ->where('is_deleted', false)
+            ->find($id);
+
+        if (!$order) {
+            return response()->json(['status' => false, 'message' => 'Sale order not found.'], 404);
+        }
+
+        $requestedItems = $request->input('items', []);
+        if (!is_array($requestedItems) || empty($requestedItems)) {
+            return response()->json(['status' => false, 'message' => 'Please select at least one item to return.'], 422);
+        }
+
+        $cashRefund = max(0, round((float) $request->input('cash_refund', 0), 2));
+        $cardRefund = max(0, round((float) $request->input('card_refund', 0), 2));
+        $bankRefund = max(0, round((float) $request->input('bank_refund', 0), 2));
+        $paidTotal = round($cashRefund + $cardRefund + $bankRefund, 2);
+        $inStorePayment = $request->has('in_store_payment')
+            ? filter_var($request->input('in_store_payment'), FILTER_VALIDATE_BOOLEAN)
+            : true;
+
+        $customerId = $request->input('customer_id') ?: $order->customer_id;
+        $customerName = $order->customer_name;
+        $customerPhone = $order->customer_phone;
+        if ($customerId && (string) $customerId !== (string) $order->customer_id) {
+            $cust = \App\Models\PosCustomer::find($customerId);
+            if ($cust) {
+                $customerName = $cust->full_name ?: $customerName;
+                $customerPhone = $cust->mobile_number
+                    ? trim(($cust->mobile_code ?? '') . ' ' . $cust->mobile_number)
+                    : $customerPhone;
+            }
+        }
+
+        $user = $request->user();
+        $staffName = $user
+            ? (trim(($user->first_name ?? '') . ' ' . ($user->last_name ?? '')) ?: ($user->name ?? 'Staff'))
+            : 'Staff';
+
+        $origItemsById = $order->items->keyBy('id');
+        $returnLines = [];
+        $subtotal = 0.0;
+        $discountTotal = 0.0;
+
+        foreach ($requestedItems as $reqItem) {
+            $origId = $reqItem['order_item_id'] ?? null;
+            $qty = max(1, (int) ($reqItem['qty'] ?? 1));
+            $orig = $origId ? $origItemsById->get($origId) : null;
+            if (!$orig) {
+                continue;
+            }
+            $maxQty = max(1, (int) ($orig->qty ?? 1));
+            if ($qty > $maxQty) {
+                $qty = $maxQty;
+            }
+
+            $unitPrice = (float) ($orig->unit_price ?? 0);
+            $origDiscPerUnit = ((float) ($orig->discount_amount ?? 0)) / $maxQty;
+            $lineDisc = round($origDiscPerUnit * $qty, 2);
+            $lineGross = round($unitPrice * $qty, 2);
+            $lineNet = round(max(0, $lineGross - $lineDisc), 2);
+
+            $subtotal += $lineNet;
+            $discountTotal += $lineDisc;
+
+            $returnLines[] = [
+                'orig' => $orig,
+                'qty' => $qty,
+                'unit_price' => $unitPrice,
+                'discount_amount' => $lineDisc,
+                'line_total' => $lineNet,
+            ];
+        }
+
+        if (empty($returnLines)) {
+            return response()->json(['status' => false, 'message' => 'No valid items selected for return.'], 422);
+        }
+
+        $subtotal = round($subtotal, 2);
+        $discountTotal = round($discountTotal, 2);
+
+        $returnOrder = DB::transaction(function () use (
+            $business,
+            $order,
+            $user,
+            $staffName,
+            $customerId,
+            $customerName,
+            $customerPhone,
+            $subtotal,
+            $discountTotal,
+            $paidTotal,
+            $cashRefund,
+            $cardRefund,
+            $bankRefund,
+            $inStorePayment,
+            $returnLines
+        ) {
+            $created = PosOrder::create([
+                'business_id' => $business->id,
+                'parent_order_id' => $order->id,
+                'order_no' => $this->generateOrderNo($business),
+                'status' => 'completed',
+                'origin_status' => 'completed',
+                'transaction_type' => 'return',
+                'in_store_payment' => $inStorePayment,
+                'customer_id' => $customerId,
+                'customer_name' => $customerName,
+                'customer_phone' => $customerPhone,
+                'subtotal' => $subtotal,
+                'discount_amount' => $discountTotal,
+                'order_discount_amount' => 0,
+                'tax_amount' => 0,
+                'total_amount' => $subtotal,
+                'paid_amount' => $paidTotal,
+                'balance_amount' => 0,
+                'cash_paid' => $cashRefund,
+                'card_paid' => $cardRefund,
+                'bank_paid' => $bankRefund,
+                'change_amount' => 0,
+                'notes' => 'Return Order Successful',
+                'created_by' => $user?->id,
+                'created_by_name' => $staffName,
+                'served_by' => $user?->id,
+                'served_by_name' => $staffName,
+                'completed_at' => now(),
+                'is_deleted' => false,
+            ]);
+
+            foreach ($returnLines as $line) {
+                $orig = $line['orig'];
+                PosOrderItem::create([
+                    'pos_order_id' => $created->id,
+                    'product_id' => $orig->product_id,
+                    'variation_id' => $orig->variation_id,
+                    'product_name' => $orig->product_name,
+                    'product_type' => $orig->product_type,
+                    'transaction_type' => 'return',
+                    'imei_serial_no' => $orig->imei_serial_no,
+                    'description' => $orig->description,
+                    'qty' => $line['qty'],
+                    'unit_price' => $line['unit_price'],
+                    'discount_amount' => $line['discount_amount'],
+                    'line_total' => $line['line_total'],
+                ]);
+
+                $this->adjustProductStock(
+                    $orig->product_id,
+                    $orig->variation_id,
+                    (int) $line['qty'],
+                    'sale'
+                );
+                $this->restorePurchaseOrderStock(
+                    $orig->product_id,
+                    $orig->variation_id,
+                    (int) $line['qty'],
+                    $orig->imei_serial_no
+                );
+            }
+
+            return $created->load(['items', 'customer']);
+        });
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Return order created successfully.',
+            'data' => $returnOrder,
+        ]);
+    }
+
+    public function removeOrderItem(Request $request, $id, $itemId)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Active business not found.'], 404);
+        }
+
+        $order = PosOrder::where('business_id', $business->id)
+            ->where('is_deleted', false)
+            ->find($id);
+
+        if (!$order) {
+            return response()->json(['status' => false, 'message' => 'Order not found.'], 404);
+        }
+
+        if (\Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')) {
+            $lastClosingAt = DB::table('pos_end_of_day_closings')
+                ->where('business_id', $business->id)
+                ->max('created_at');
+            $orderRefTime = $order->completed_at ?: $order->updated_at ?: $order->created_at;
+            if ($lastClosingAt && $orderRefTime && strtotime((string) $orderRefTime) <= strtotime((string) $lastClosingAt)) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Items cannot be removed after daily closing has been submitted.',
+                ], 422);
+            }
+        }
+
+        $txResult = DB::transaction(function () use ($order, $itemId) {
+            $itemCount = $order->items()->count();
+            if ($itemCount <= 1) {
+                return ['error' => 'Cannot remove the last item from an order.'];
+            }
+
+            $item = $order->items()->where('id', $itemId)->first();
+            if (!$item) {
+                return ['error' => 'Order item not found.'];
+            }
+
+            $qty = max(1, (int) ($item->qty ?? 1));
+            $txType = (string) ($item->transaction_type ?? 'sale');
+            if ($txType === 'sale' || $txType === 'replace') {
+                $this->adjustProductStock($item->product_id, $item->variation_id, $qty, 'sale');
+            } elseif ($txType === 'return') {
+                $this->adjustProductStock($item->product_id, $item->variation_id, -$qty, 'sale');
+            }
+
+            $item->delete();
+            $this->recalculateMixedOrderTotals($order);
+
+            return ['error' => null];
+        });
+
+        if (!empty($txResult['error'])) {
+            return response()->json([
+                'status' => false,
+                'message' => $txResult['error'],
+            ], 422);
+        }
+
+        $freshOrder = $order->fresh(['items', 'customer']);
+        self::attachOrderItemStock(collect([$freshOrder]));
+
+        return response()->json([
+            'status' => true,
+            'message' => 'Item removed from order successfully.',
+            'data' => $freshOrder,
+        ]);
+    }
+
+    public function getPublicReceipt(Request $request, $identifier)
+    {
+        $identifier = trim((string) $identifier);
+        if ($identifier === '') {
+            return response()->json(['status' => false, 'message' => 'Receipt identifier is required.'], 422);
+        }
+
+        $isUuid = \Illuminate\Support\Str::isUuid($identifier);
+        $findInCurrentSchema = function () use ($identifier, $isUuid) {
+            $q = PosOrder::with(['items', 'customer'])->where('is_deleted', false);
+            $q->where(function ($sub) use ($identifier, $isUuid) {
+                $sub->where('order_no', $identifier);
+                if ($isUuid) {
+                    $sub->orWhere('id', $identifier);
+                }
+            });
+            return $q->first();
+        };
+
+        $order = $findInCurrentSchema();
+
+        if (!$order) {
+            try {
+                $schemas = DB::table('information_schema.tables')
+                    ->where('table_name', 'pos_orders')
+                    ->pluck('table_schema')
+                    ->unique()
+                    ->values();
+                foreach ($schemas as $schema) {
+                    if (!preg_match('/^[a-zA-Z0-9_]+$/', (string) $schema)) {
+                        continue;
+                    }
+                    DB::statement("SET search_path TO {$schema}, public");
+                    $order = $findInCurrentSchema();
+                    if ($order) {
+                        break;
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Keep resilient
+            }
+        }
+
+        if (!$order) {
+            return response()->json(['status' => false, 'message' => 'Receipt not found.'], 404);
+        }
+
+        $business = null;
+        if (!empty($order->business_id)) {
+            $business = \App\Models\Business::find($order->business_id);
+        }
+
+        return response()->json([
+            'status' => true,
+            'data' => [
+                'order' => $order,
+                'business' => $business ? [
+                    'id' => $business->id,
+                    'name' => $business->business_name ?? $business->name,
+                    'business_name' => $business->business_name ?? $business->name,
+                    'address' => $business->address,
+                    'post_code' => $business->post_code ?? $business->postcode ?? $business->zip_code ?? null,
+                    'postcode' => $business->post_code ?? $business->postcode ?? $business->zip_code ?? null,
+                    'phone' => $business->phone ?? $business->tel ?? $business->mobile_number ?? null,
+                    'mobile_country_code' => $business->mobile_country_code ?? null,
+                    'mobile_no' => $business->mobile_no ?? null,
+                    'currency' => $business->currency ?? null,
+                    'timezone' => $business->timezone ?? null,
+                ] : null,
+            ],
+        ]);
+    }
+
+    private function recalculateMixedOrderTotals(PosOrder $order): void
+    {
+        $order->load('items');
+        $newSub = 0.0;
+        $newItemDisc = 0.0;
+        $netTotal = 0.0;
+        foreach ($order->items as $oi) {
+            $oiGross = round((float) ($oi->unit_price ?? 0) * (int) ($oi->qty ?? 1), 2);
+            $oiDisc = round((float) ($oi->discount_amount ?? 0), 2);
+            $oiLine = round((float) ($oi->line_total ?? max(0, $oiGross - $oiDisc)), 2);
+            if (in_array($oi->transaction_type, ['return', 'trade_in'], true)) {
+                $netTotal -= $oiLine;
+            } else {
+                $newSub += $oiGross;
+                $newItemDisc += $oiDisc;
+                $netTotal += $oiLine;
+            }
+        }
+
+        $order->subtotal = round($newSub, 2);
+        $order->discount_amount = round($newItemDisc, 2);
+        $saleTotal = max(0.0, round($netTotal - (float) ($order->order_discount_amount ?? 0), 2));
+        $order->total_amount = $saleTotal;
+        $paid = round((float) ($order->paid_amount ?? 0), 2);
+        $order->balance_amount = max(0.0, round($saleTotal - $paid, 2));
+        $order->change_amount = max(0.0, round($paid - $saleTotal, 2));
+        $order->save();
     }
 
     public function uploadOrderDocuments(Request $request, $id)
@@ -1477,6 +2344,60 @@ class PosCartController extends Controller
             'message' => 'Document deleted.',
             'data' => $order->fresh('items'),
         ]);
+    }
+
+    private function restorePurchaseOrderStock(?string $productId, ?string $variationId, int $qty, ?string $imeiSerialNo = null): void
+    {
+        $targetProductId = (string) ($variationId ?: $productId);
+        if ($targetProductId === '' || $qty <= 0) {
+            return;
+        }
+
+        $rawSerial = trim((string) ($imeiSerialNo ?? ''));
+        if ($rawSerial !== '') {
+            $cleanSerial = preg_replace('/^(IMEI No|Serial No)\s*:\s*/i', '', $rawSerial);
+            $matchedRow = DB::table('purchase_order_items')
+                ->join('purchase_orders', 'purchase_orders.id', '=', 'purchase_order_items.purchase_order_id')
+                ->where('purchase_orders.is_deleted', false)
+                ->where('purchase_orders.status', 'completed')
+                ->where('purchase_order_items.product_id', $targetProductId)
+                ->where('purchase_order_items.imei_serial_no', 'ilike', "%{$cleanSerial}%")
+                ->orderBy('purchase_order_items.created_at', 'desc')
+                ->select('purchase_order_items.id', 'purchase_order_items.received_quantity', 'purchase_order_items.quantity')
+                ->first();
+
+            if ($matchedRow) {
+                $maxQty = max(1, (int) ($matchedRow->quantity ?? 1));
+                $nextReceived = min($maxQty, max(0, (int) ($matchedRow->received_quantity ?? 0)) + $qty);
+                DB::table('purchase_order_items')
+                    ->where('id', $matchedRow->id)
+                    ->update([
+                        'received_quantity' => $nextReceived,
+                        'updated_at' => now(),
+                    ]);
+                return;
+            }
+        }
+
+        $latestRow = DB::table('purchase_order_items')
+            ->join('purchase_orders', 'purchase_orders.id', '=', 'purchase_order_items.purchase_order_id')
+            ->where('purchase_orders.is_deleted', false)
+            ->where('purchase_orders.status', 'completed')
+            ->where('purchase_order_items.product_id', $targetProductId)
+            ->orderBy('purchase_order_items.created_at', 'desc')
+            ->select('purchase_order_items.id', 'purchase_order_items.received_quantity', 'purchase_order_items.quantity')
+            ->first();
+
+        if ($latestRow) {
+            $maxQty = max(1, (int) ($latestRow->quantity ?? 1));
+            $nextReceived = min($maxQty, max(0, (int) ($latestRow->received_quantity ?? 0)) + $qty);
+            DB::table('purchase_order_items')
+                ->where('id', $latestRow->id)
+                ->update([
+                    'received_quantity' => $nextReceived,
+                    'updated_at' => now(),
+                ]);
+        }
     }
 
     private function deductPurchaseOrderStock(PosOrder $order): void
@@ -1644,6 +2565,26 @@ class PosCartController extends Controller
             $cart->completed_at = now();
             $this->deductPurchaseOrderStock($cart);
         }
+
+        $initialRemark = trim((string) $request->input('remarks', ''));
+        $initialPaid = round((float) ($cart->cash_paid ?? 0) + (float) ($cart->card_paid ?? 0) + (float) ($cart->bank_paid ?? 0), 2);
+        if ($initialPaid > 0 || $initialRemark !== '') {
+            if (!\Illuminate\Support\Facades\Schema::hasColumn('pos_orders', 'payment_logs')) {
+                DB::statement('ALTER TABLE pos_orders ADD COLUMN IF NOT EXISTS payment_logs JSONB NULL');
+            }
+            $existingLogs = is_array($cart->payment_logs ?? null) ? $cart->payment_logs : [];
+            $existingLogs[] = [
+                'id' => (string) Str::uuid(),
+                'date' => now()->toIso8601String(),
+                'cash_paid' => round((float) ($cart->cash_paid ?? 0), 2),
+                'card_paid' => round((float) ($cart->card_paid ?? 0), 2),
+                'bank_paid' => round((float) ($cart->bank_paid ?? 0), 2),
+                'amount' => $initialPaid,
+                'remarks' => $initialRemark,
+            ];
+            $cart->payment_logs = $existingLogs;
+        }
+
         $cart->save();
 
         return response()->json([
@@ -1816,6 +2757,9 @@ class PosCartController extends Controller
                 $tx = strtolower((string) ($item->transaction_type ?? 'sale'));
                 $amt = abs((float) ($item->line_total ?? ((float) ($item->unit_price ?? 0) * (int) ($item->qty ?? 1))));
                 if (in_array($tx, ['return', 'trade'], true)) {
+                    if ($tx === 'return' && $order->in_store_payment === false) {
+                        continue;
+                    }
                     // Allocate return/trade payout proportionally or to cash if unpaid
                     if ((float) ($order->card_paid ?? 0) > 0 && (float) ($order->cash_paid ?? 0) <= 0) {
                         $retTradeCard += $amt;
@@ -1939,9 +2883,9 @@ class PosCartController extends Controller
             }
         }
 
-        $availCash = round(max(0, $receivedCash - $retTradeCash - $inStoreCash - $expSalesCash), 2);
-        $availCard = round(max(0, $receivedCard - $retTradeCard - $inStoreCard - $expSalesCard), 2);
-        $availBank = round(max(0, $receivedBank - $retTradeBank - $inStoreBank - $expSalesBank), 2);
+        $availCash = round($receivedCash - $retTradeCash - $inStoreCash - $expSalesCash, 2);
+        $availCard = round($receivedCard - $retTradeCard - $inStoreCard - $expSalesCard, 2);
+        $availBank = round($receivedBank - $retTradeBank - $inStoreBank - $expSalesBank, 2);
 
         $totalSalesExp = round($expSalesCash + $expSalesCard + $expSalesBank, 2);
         $totalReserveExp = round($expReserveCash + $expReserveCard + $expReserveBank, 2);
@@ -2176,6 +3120,11 @@ class PosCartController extends Controller
         $payFromSales = ['total' => 0.0, 'cash' => 0.0, 'card' => 0.0, 'bank' => 0.0];
         $payFromReserve = ['total' => 0.0, 'cash' => 0.0, 'card' => 0.0, 'bank' => 0.0];
         $expTotal = ['total' => 0.0, 'sales' => ['cash' => 0.0, 'card' => 0.0, 'bank' => 0.0], 'reserve' => ['cash' => 0.0, 'card' => 0.0, 'bank' => 0.0]];
+        $supTotal = 0.0;
+        $supFromSalesTotal = 0.0;
+        $supFromReserveTotal = 0.0;
+        $supSalesMap = [];
+        $supReserveMap = [];
         $totalRetTrade = 0.0;
 
         $salesMap = [];
@@ -2217,6 +3166,25 @@ class PosCartController extends Controller
             foreach (['cash', 'card', 'bank'] as $k) {
                 $expTotal['sales'][$k] += (float) ($rst['total_expense']['sales'][$k] ?? 0);
                 $expTotal['reserve'][$k] += (float) ($rst['total_expense']['reserve'][$k] ?? 0);
+            }
+
+            $rstSup = $rst['supplier_payments'] ?? [];
+            $supTotal += (float) ($rstSup['total'] ?? 0);
+            $supFromSalesTotal += (float) ($rstSup['from_sales_total'] ?? 0);
+            $supFromReserveTotal += (float) ($rstSup['from_reserve_total'] ?? 0);
+            foreach (($rstSup['from_sales'] ?? []) as $spItem) {
+                $sName = (string) ($spItem['name'] ?? 'Supplier');
+                if (!isset($supSalesMap[$sName])) {
+                    $supSalesMap[$sName] = ['name' => $sName, 'amount' => 0.0];
+                }
+                $supSalesMap[$sName]['amount'] = round($supSalesMap[$sName]['amount'] + (float) ($spItem['amount'] ?? 0), 2);
+            }
+            foreach (($rstSup['from_reserve'] ?? []) as $spItem) {
+                $sName = (string) ($spItem['name'] ?? 'Supplier');
+                if (!isset($supReserveMap[$sName])) {
+                    $supReserveMap[$sName] = ['name' => $sName, 'amount' => 0.0];
+                }
+                $supReserveMap[$sName]['amount'] = round($supReserveMap[$sName]['amount'] + (float) ($spItem['amount'] ?? 0), 2);
             }
 
             foreach (($snap['sales_summary'] ?? []) as $s) {
@@ -2278,6 +3246,13 @@ class PosCartController extends Controller
                 'total_payments' => round($totalPayments, 2),
                 'payments_from_sales' => array_map(fn ($v) => round($v, 2), $payFromSales),
                 'payments_from_reserve' => array_map(fn ($v) => round($v, 2), $payFromReserve),
+                'supplier_payments' => [
+                    'total' => round($supTotal, 2),
+                    'from_sales_total' => round($supFromSalesTotal, 2),
+                    'from_reserve_total' => round($supFromReserveTotal, 2),
+                    'from_sales' => array_values($supSalesMap),
+                    'from_reserve' => array_values($supReserveMap),
+                ],
                 'total_expense' => [
                     'total' => round($expTotal['total'], 2),
                     'sales' => array_map(fn ($v) => round($v, 2), $expTotal['sales']),
@@ -2460,5 +3435,182 @@ class PosCartController extends Controller
             'status' => true,
             'message' => 'Business closing undone successfully.',
         ]);
+    }
+
+    public function getOrderPaymentLogs(Request $request)
+    {
+        $business = $this->resolveActiveBusiness($request);
+        if (!$business) {
+            return response()->json(['status' => false, 'message' => 'Business not found.'], 404);
+        }
+
+        $lastClosing = null;
+        if (\Illuminate\Support\Facades\Schema::hasTable('pos_end_of_day_closings')) {
+            $lastClosing = DB::table('pos_end_of_day_closings')
+                ->where('business_id', (string) $business->id)
+                ->orderByDesc('created_at')
+                ->first();
+        }
+
+        $ordersQuery = PosOrder::with(['items', 'customer'])
+            ->where('business_id', $business->id)
+            ->where('is_deleted', false)
+            ->where('status', 'completed')
+            ->whereRaw('(COALESCE(cash_paid, 0) + COALESCE(card_paid, 0) + COALESCE(bank_paid, 0)) > 0');
+
+        if ($lastClosing && !empty($lastClosing->created_at)) {
+            $ordersQuery->whereRaw('COALESCE(completed_at, updated_at, created_at) > ?', [
+                $lastClosing->created_at,
+            ]);
+        }
+
+        $orders = $ordersQuery
+            ->orderByRaw('COALESCE(completed_at, updated_at, created_at) DESC')
+            ->get();
+
+        self::attachCustomerBalanceSnapshots($orders, (string) $business->id);
+
+        $cashReceived = 0.0;
+        $cardReceived = 0.0;
+        $bankReceived = 0.0;
+        $giftCardReceived = 0.0;
+        $newSaleReceived = 0.0;
+        $creditTopUpReceived = 0.0;
+
+        foreach ($orders as $order) {
+            $c = round((float) ($order->cash_paid ?? 0), 2);
+            $cd = round((float) ($order->card_paid ?? 0), 2);
+            $b = round((float) ($order->bank_paid ?? 0), 2);
+            $g = round((float) ($order->gift_card_paid ?? 0), 2);
+            $rowTotal = round($c + $cd + $b + $g, 2);
+
+            $cashReceived += $c;
+            $cardReceived += $cd;
+            $bankReceived += $b;
+            $giftCardReceived += $g;
+            $newSaleReceived += $rowTotal;
+        }
+
+        $totalReceived = round($cashReceived + $cardReceived + $bankReceived + $giftCardReceived, 2);
+
+        return response()->json([
+            'status' => true,
+            'summary' => [
+                'total' => ['received' => $totalReceived, 'paid_out' => 0.0, 'available' => $totalReceived],
+                'new_sale' => ['received' => round($newSaleReceived, 2), 'paid_out' => 0.0, 'available' => round($newSaleReceived, 2)],
+                'credit_top_up' => ['received' => round($creditTopUpReceived, 2), 'paid_out' => 0.0, 'available' => round($creditTopUpReceived, 2)],
+                'cash' => ['received' => round($cashReceived, 2), 'paid_out' => 0.0, 'available' => round($cashReceived, 2)],
+                'card' => ['received' => round($cardReceived, 2), 'paid_out' => 0.0, 'available' => round($cardReceived, 2)],
+                'bank' => ['received' => round($bankReceived, 2), 'paid_out' => 0.0, 'available' => round($bankReceived, 2)],
+                'gift_card' => ['received' => round($giftCardReceived, 2), 'paid_out' => 0.0, 'available' => round($giftCardReceived, 2)],
+            ],
+            'data' => $orders,
+        ]);
+    }
+
+    public static function attachCustomerBalanceSnapshots($orders, string $businessId): void
+    {
+        $hasLedgerTable = \Illuminate\Support\Facades\Schema::hasTable('pos_customer_ledger_entries');
+        $customerBalanceSnapshots = [];
+
+        foreach ($orders as $o) {
+            if (!$o || $o->status !== 'completed' || !$o->customer || !$o->customer->manage_balance) {
+                continue;
+            }
+            $cid = (string) $o->customer->id;
+            if (!isset($customerBalanceSnapshots[$cid])) {
+                $custOrders = PosOrder::where('business_id', $businessId)
+                    ->where('is_deleted', false)
+                    ->where('status', 'completed')
+                    ->where('customer_id', $cid)
+                    ->get(['id', 'total_amount', 'paid_amount', 'completed_at', 'updated_at', 'created_at']);
+
+                $timeline = [];
+                foreach ($custOrders as $co) {
+                    $t = (string) ($co->completed_at ?: $co->updated_at ?: $co->created_at);
+                    $timeline[] = [
+                        'kind' => 'order',
+                        'order_id' => (string) $co->id,
+                        'delta' => round((float) ($co->total_amount ?? 0) - (float) ($co->paid_amount ?? 0), 2),
+                        'ts' => strtotime($t) ?: 0,
+                        'seq' => 0,
+                    ];
+                }
+
+                if ($hasLedgerTable) {
+                    $manualRows = DB::table('pos_customer_ledger_entries')
+                        ->where('business_id', $businessId)
+                        ->where('customer_id', $cid)
+                        ->where('is_deleted', false)
+                        ->orderBy('created_at', 'asc')
+                        ->get(['entry_type', 'amount', 'transaction_date', 'created_at']);
+
+                    foreach ($manualRows as $idx => $mr) {
+                        $ca = (string) ($mr->created_at ?: now()->toDateTimeString());
+                        $cd = date('Y-m-d', strtotime($ca) ?: time());
+                        $td = !empty($mr->transaction_date) ? (string) $mr->transaction_date : $cd;
+                        $tsStr = $td === $cd ? $ca : ($td . ' ' . date('H:i:s', strtotime($ca) ?: time()));
+                        $amt = round((float) ($mr->amount ?? 0), 2);
+                        $timeline[] = [
+                            'kind' => 'manual',
+                            'order_id' => null,
+                            'delta' => $mr->entry_type === 'balance' ? $amt : -$amt,
+                            'ts' => strtotime($tsStr) ?: 0,
+                            'seq' => 10 + $idx,
+                        ];
+                    }
+                }
+
+                usort($timeline, fn ($a, $b) => $a['ts'] === $b['ts'] ? ($a['seq'] <=> $b['seq']) : ($a['ts'] <=> $b['ts']));
+
+                $run = 0.0;
+                $map = [];
+                foreach ($timeline as $ev) {
+                    $prev = $run;
+                    $run = round($run + $ev['delta'], 2);
+                    if ($ev['kind'] === 'order' && $ev['order_id']) {
+                        $map[$ev['order_id']] = ['prev' => $prev, 'new' => $run];
+                    }
+                }
+                $customerBalanceSnapshots[$cid] = $map;
+            }
+
+            $snap = $customerBalanceSnapshots[$cid][(string) $o->id] ?? null;
+            if ($snap) {
+                $o->setAttribute('previous_balance', $snap['prev']);
+                $o->setAttribute('new_balance', $snap['new']);
+            }
+        }
+    }
+
+    public static function attachOrderItemStock($orders): void
+    {
+        $productIds = [];
+        foreach ($orders as $o) {
+            if (!$o || !$o->items) continue;
+            foreach ($o->items as $it) {
+                $pid = $it->variation_id ?: $it->product_id;
+                if ($pid) $productIds[] = (string) $pid;
+            }
+        }
+        $productIds = array_values(array_unique($productIds));
+        if (empty($productIds)) return;
+
+        $productsById = Product::whereIn('id', $productIds)
+            ->get(['id', 'stock_quantity', 'apply_stock_strictly', 'is_serialized'])
+            ->keyBy(fn ($p) => (string) $p->id);
+
+        foreach ($orders as $o) {
+            if (!$o || !$o->items) continue;
+            foreach ($o->items as $it) {
+                $pid = (string) ($it->variation_id ?: $it->product_id ?: '');
+                $prod = $pid !== '' ? ($productsById[$pid] ?? null) : null;
+                if ($prod) {
+                    $it->setAttribute('stock', (int) ($prod->stock_quantity ?? 0));
+                    $it->setAttribute('apply_stock_strictly', $prod->apply_stock_strictly === null ? true : (bool) $prod->apply_stock_strictly);
+                    $it->setAttribute('is_serialized', (bool) ($prod->is_serialized ?? false));
+                }
+            }
+        }
     }
 }

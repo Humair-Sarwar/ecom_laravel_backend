@@ -37,12 +37,15 @@ class PosOrder extends Model
         'change_amount',
         'notes',
         'documents',
+        'payment_logs',
         'created_by',
         'created_by_name',
         'served_by',
         'served_by_name',
         'completed_at',
         'is_deleted',
+        'in_store_payment',
+        'parent_order_id',
     ];
 
     protected $casts = [
@@ -59,7 +62,9 @@ class PosOrder extends Model
         'change_amount' => 'float',
         'completed_at' => 'datetime',
         'is_deleted' => 'boolean',
+        'in_store_payment' => 'boolean',
         'documents' => 'array',
+        'payment_logs' => 'array',
     ];
 
     public function items()

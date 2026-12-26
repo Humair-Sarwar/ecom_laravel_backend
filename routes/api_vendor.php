@@ -20,6 +20,9 @@ Route::prefix('vendor/auth')->group(function () {
     Route::post('/login', [VendorAuthController::class, 'login']);
 });
 
+// Public POS Receipt Route
+Route::get('/vendor/pos/public-receipt/{identifier}', [PosCartController::class, 'getPublicReceipt']);
+
 Route::prefix('vendor')->middleware(['auth:sanctum', 'user_type:2', 'set_tenant_schema'])->group(function (){
     Route::get('/auth/me', [VendorAuthController::class, 'me']);
     Route::post('/auth/switch-business', [VendorAuthController::class, 'switchBusiness']);
@@ -70,10 +73,17 @@ Route::prefix('vendor')->middleware(['auth:sanctum', 'user_type:2', 'set_tenant_
     Route::post('/pos/cart/process-payment', [PosCartController::class, 'processPayment']);
     Route::post('/pos/cart/save-status', [PosCartController::class, 'saveStatus']);
     Route::get('/pos/orders', [PosCartController::class, 'listOrders']);
+    Route::get('/pos/order-payment-logs', [PosCartController::class, 'getOrderPaymentLogs']);
     Route::get('/pos/orders/find-receipt', [PosCartController::class, 'findOrderByReceipt']);
     Route::post('/pos/orders/open-by-receipt', [PosCartController::class, 'openOrderByReceipt']);
     Route::post('/pos/orders/{id}/load-to-cart', [PosCartController::class, 'loadOrderToCart']);
     Route::post('/pos/orders/{id}/update-payment', [PosCartController::class, 'updateOrderPayment']);
+    Route::post('/pos/orders/{id}/add-items', [PosCartController::class, 'addItemsToOrder']);
+    Route::post('/pos/orders/{id}/email-receipt', [PosCartController::class, 'sendReceiptEmail']);
+    Route::post('/pos/orders/{id}/void-credit', [PosCartController::class, 'voidCreditOrder']);
+    Route::post('/pos/orders/{id}/create-return', [PosCartController::class, 'createReturnOrder']);
+    Route::post('/pos/orders/{id}/toggle-in-store-payment', [PosCartController::class, 'toggleReturnInStorePayment']);
+    Route::delete('/pos/orders/{id}/items/{itemId}', [PosCartController::class, 'removeOrderItem']);
     Route::post('/pos/orders/{id}/documents', [PosCartController::class, 'uploadOrderDocuments']);
     Route::delete('/pos/orders/{id}/documents/{docId}', [PosCartController::class, 'deleteOrderDocument']);
     Route::post('/pos/orders/bulk-delete', [PosCartController::class, 'deleteOrders']);
@@ -86,6 +96,7 @@ Route::prefix('vendor')->middleware(['auth:sanctum', 'user_type:2', 'set_tenant_
     Route::delete('/pos/business-closing/{id}', [PosCartController::class, 'undoBusinessClosing']);
 
     // POS Customers Routes
+    Route::get('/pos/customer-payments', [PosCustomerController::class, 'customerPayments']);
     Route::get('/pos/customers', [PosCustomerController::class, 'index']);
     Route::post('/pos/customers', [PosCustomerController::class, 'store']);
     Route::post('/pos/customers/detach-cart', [PosCustomerController::class, 'detachFromCart']);

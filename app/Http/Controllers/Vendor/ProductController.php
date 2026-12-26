@@ -1767,8 +1767,9 @@ class ProductController extends Controller
         }
         unset($posItem);
 
-        // When searching, attach any matching IMEI/serial number from purchase orders for serialized products
-        if ($search !== '' && !empty($posItems)) {
+        // When searching or expand_serials=1, attach matching/available IMEI/serial numbers from purchase orders for serialized products
+        $expandSerials = $request->boolean('expand_serials', false);
+        if (($search !== '' || $expandSerials) && !empty($posItems)) {
             try {
                 $targetIds = [];
                 foreach ($posItems as $pi) {
@@ -1792,18 +1793,27 @@ class ProductController extends Controller
                         ->where('pos_orders.is_deleted', false)
                         ->whereIn('pos_orders.status', ['cart', 'pending', 'in_progress', 'completed'])
                         ->whereNotNull('pos_order_items.imei_serial_no')
-                        ->pluck('pos_order_items.imei_serial_no');
-                    foreach ($usedRows as $uSerial) {
-                        $trimmed = trim((string) $uSerial);
-                        if ($trimmed !== '') {
-                            $usedSerialsLower[strtolower($trimmed)] = true;
+                        ->select('pos_order_items.imei_serial_no', 'pos_order_items.transaction_type')
+                        ->get();
+                    $serialNetCounts = [];
+                    foreach ($usedRows as $uRow) {
+                        $trimmed = trim((string) ($uRow->imei_serial_no ?? ''));
+                        if ($trimmed === '') continue;
+                        $k = strtolower($trimmed);
+                        $tx = strtolower((string) ($uRow->transaction_type ?? 'sale'));
+                        $delta = $tx === 'return' ? -1 : 1;
+                        $serialNetCounts[$k] = ($serialNetCounts[$k] ?? 0) + $delta;
+                    }
+                    foreach ($serialNetCounts as $k => $cnt) {
+                        if ($cnt > 0) {
+                            $usedSerialsLower[$k] = true;
                         }
                     }
                 }
 
                 $serialsByProductId = [];
                 if (!empty($targetIds) && \Illuminate\Support\Facades\Schema::hasTable('purchase_order_items')) {
-                    $poSerialRows = DB::table('purchase_order_items')
+                    $poQuery = DB::table('purchase_order_items')
                         ->leftJoin('purchase_orders', 'purchase_orders.id', '=', 'purchase_order_items.purchase_order_id')
                         ->where(function ($q) {
                             $q->whereNull('purchase_orders.id')
@@ -1811,7 +1821,11 @@ class ProductController extends Controller
                         })
                         ->whereIn('purchase_order_items.product_id', $targetIds)
                         ->whereNotNull('purchase_order_items.imei_serial_no')
-                        ->where('purchase_order_items.imei_serial_no', 'ilike', "%{$search}%")
+                        ->where('purchase_order_items.imei_serial_no', '!=', '');
+                    if ($search !== '') {
+                        $poQuery->where('purchase_order_items.imei_serial_no', 'ilike', "%{$search}%");
+                    }
+                    $poSerialRows = $poQuery
                         ->select('purchase_order_items.product_id', 'purchase_order_items.imei_serial_no')
                         ->orderByDesc('purchase_order_items.created_at')
                         ->get();
@@ -1821,42 +1835,44 @@ class ProductController extends Controller
                         if ($pid === '') continue;
                         $parts = array_filter(array_map('trim', explode(',', (string) $row->imei_serial_no)));
                         foreach ($parts as $serialVal) {
-                            if (stripos($serialVal, $search) !== false) {
-                                $serialsByProductId[$pid][] = $serialVal;
+                            if ($search === '' || stripos($serialVal, $search) !== false) {
+                                if (!in_array($serialVal, $serialsByProductId[$pid] ?? [], true)) {
+                                    $serialsByProductId[$pid][] = $serialVal;
+                                }
                             }
                         }
                     }
                 }
 
-                $pickMatchedSerial = function (string $pid, array $specs = []) use ($serialsByProductId, $usedSerialsLower, $search) {
+                $collectAvailableSerials = function (string $pid, array $specs = []) use ($serialsByProductId, $usedSerialsLower, $search) {
                     $candidates = $serialsByProductId[$pid] ?? [];
                     $specSerialRaw = trim((string) ($specs['imei_serial_no'] ?? ''));
                     if ($specSerialRaw !== '') {
                         foreach (array_filter(array_map('trim', explode(',', $specSerialRaw))) as $sp) {
-                            if (stripos($sp, $search) !== false && !in_array($sp, $candidates, true)) {
+                            if (($search === '' || stripos($sp, $search) !== false) && !in_array($sp, $candidates, true)) {
                                 $candidates[] = $sp;
                             }
                         }
                     }
-                    if (empty($candidates)) {
-                        return [null, false];
-                    }
-                    // Prefer an available (not reserved/sold) serial first
+                    $avail = [];
                     foreach ($candidates as $cand) {
                         if (empty($usedSerialsLower[strtolower($cand)])) {
-                            return [$cand, true];
+                            $avail[] = $cand;
                         }
                     }
-                    return [$candidates[0], false];
+                    return [$candidates, $avail];
                 };
 
                 foreach ($posItems as &$posItem) {
                     if (!empty($posItem['is_serialized'])) {
                         $itemSpecs = is_array($posItem['specs'] ?? null) ? $posItem['specs'] : [];
-                        [$mSerial, $mAvail] = $pickMatchedSerial((string) ($posItem['id'] ?? ''), $itemSpecs);
-                        if ($mSerial !== null) {
-                            $posItem['matched_serial'] = $mSerial;
-                            $posItem['matched_serial_available'] = $mAvail;
+                        [$candidates, $availList] = $collectAvailableSerials((string) ($posItem['id'] ?? ''), $itemSpecs);
+                        if ($search !== '' && !empty($candidates)) {
+                            $posItem['matched_serial'] = !empty($availList) ? $availList[0] : $candidates[0];
+                            $posItem['matched_serial_available'] = !empty($availList);
+                        }
+                        if ($expandSerials) {
+                            $posItem['available_serials'] = $availList;
                         }
                     }
                     if (!empty($posItem['variations']) && is_array($posItem['variations'])) {
@@ -1866,10 +1882,13 @@ class ProductController extends Controller
                                 : !empty($posItem['is_serialized']);
                             if ($varSerialized) {
                                 $varSpecs = is_array($variation['specs'] ?? null) ? $variation['specs'] : [];
-                                [$vSerial, $vAvail] = $pickMatchedSerial((string) ($variation['id'] ?? ''), $varSpecs);
-                                if ($vSerial !== null) {
-                                    $variation['matched_serial'] = $vSerial;
-                                    $variation['matched_serial_available'] = $vAvail;
+                                [$vCandidates, $vAvailList] = $collectAvailableSerials((string) ($variation['id'] ?? ''), $varSpecs);
+                                if ($search !== '' && !empty($vCandidates)) {
+                                    $variation['matched_serial'] = !empty($vAvailList) ? $vAvailList[0] : $vCandidates[0];
+                                    $variation['matched_serial_available'] = !empty($vAvailList);
+                                }
+                                if ($expandSerials) {
+                                    $variation['available_serials'] = $vAvailList;
                                 }
                             }
                         }
@@ -2486,7 +2505,7 @@ class ProductController extends Controller
         ], 200);
     }
 
-    public function getPosProductStockHistory($id)
+    public function getPosProductStockHistory(Request $request, $id)
     {
         $businessId = $this->activeBusinessId($request);
         $product = Product::where('business_id', $businessId)
@@ -2521,6 +2540,31 @@ class ProductController extends Controller
 
         $isSerializedProduct = (bool) ($product->is_serialized ?? false);
 
+        $usedSerialsLower = [];
+        if ($isSerializedProduct && \Illuminate\Support\Facades\Schema::hasTable('pos_order_items')) {
+            $usedRows = DB::table('pos_order_items')
+                ->join('pos_orders', 'pos_orders.id', '=', 'pos_order_items.pos_order_id')
+                ->where('pos_orders.is_deleted', false)
+                ->whereIn('pos_orders.status', ['cart', 'pending', 'in_progress', 'completed'])
+                ->whereNotNull('pos_order_items.imei_serial_no')
+                ->select('pos_order_items.imei_serial_no', 'pos_order_items.transaction_type')
+                ->get();
+            $serialNetCounts = [];
+            foreach ($usedRows as $uRow) {
+                $trimmed = trim((string) ($uRow->imei_serial_no ?? ''));
+                if ($trimmed === '') continue;
+                $k = strtolower($trimmed);
+                $tx = strtolower((string) ($uRow->transaction_type ?? 'sale'));
+                $delta = $tx === 'return' ? -1 : 1;
+                $serialNetCounts[$k] = ($serialNetCounts[$k] ?? 0) + $delta;
+            }
+            foreach ($serialNetCounts as $k => $cnt) {
+                if ($cnt > 0) {
+                    $usedSerialsLower[$k] = true;
+                }
+            }
+        }
+
         $purchases = collect();
         foreach ($poItems as $item) {
             $po = $item->purchaseOrder;
@@ -2550,6 +2594,11 @@ class ProductController extends Controller
                 $availQty = ($item->received_at !== null || optional($po)->status === 'completed')
                     ? max(0, $received)
                     : ($received > 0 ? $received : $qty);
+                $isSerialUsed = $isSerializedProduct && $serialVal !== '' && !empty($usedSerialsLower[strtolower($serialVal)]);
+                $effectiveAvail = $isSerialUsed ? 0 : $availQty;
+                $rowStatus = $effectiveAvail > 0
+                    ? 'AVAILABLE'
+                    : ($isSerializedProduct ? 'SOLD OUT' : 'UNAVAILABLE');
                 $purchases->push([
                     'id' => count($serialList) > 1 ? "{$item->id}_{$sIdx}" : $item->id,
                     'purchase_order_id' => $item->purchase_order_id,
@@ -2557,12 +2606,12 @@ class ProductController extends Controller
                     'supplier_name' => $supplierName,
                     'supplier' => $supplierPayload,
                     'quantity' => $qty,
-                    'available_qty' => $availQty,
+                    'available_qty' => $effectiveAvail,
                     'unit_price' => (float) ($item->unit_cost ?? 0),
                     'pack_price' => (float) ($item->pack_price ?? $item->unit_cost ?? 0),
                     'description' => $item->description ?: 'N/A',
                     'imei_serial_no' => $serialVal,
-                    'status' => $availQty > 0 ? 'AVAILABLE' : 'UNAVAILABLE',
+                    'status' => $rowStatus,
                     'created_at' => $item->created_at ? $item->created_at->toIso8601String() : null,
                 ]);
             }
@@ -2574,15 +2623,83 @@ class ProductController extends Controller
             : (is_string($product->specs ?? null) ? (json_decode($product->specs, true) ?: []) : []);
         $adjustments = is_array($specs['stock_adjustments'] ?? null) ? array_reverse($specs['stock_adjustments']) : [];
 
+        $sales = collect();
+        $returns = collect();
+        $posBusinessId = \App\Models\Business::where('owner_id', $businessId)->value('id');
+        if (\Illuminate\Support\Facades\Schema::hasTable('pos_order_items')) {
+            $orderItemsQuery = DB::table('pos_order_items')
+                ->join('pos_orders', 'pos_orders.id', '=', 'pos_order_items.pos_order_id')
+                ->where('pos_orders.is_deleted', false)
+                ->where('pos_orders.status', 'completed')
+                ->where(function ($q) use ($productIds) {
+                    $q->whereIn('pos_order_items.product_id', $productIds)
+                      ->orWhereIn('pos_order_items.variation_id', $productIds);
+                });
+            if ($posBusinessId) {
+                $orderItemsQuery->where('pos_orders.business_id', $posBusinessId);
+            }
+            $orderItemRows = $orderItemsQuery
+                ->orderByRaw('COALESCE(pos_orders.completed_at, pos_orders.updated_at, pos_orders.created_at) DESC')
+                ->select(
+                    'pos_order_items.id',
+                    'pos_order_items.pos_order_id',
+                    'pos_order_items.product_name',
+                    'pos_order_items.imei_serial_no',
+                    'pos_order_items.transaction_type',
+                    'pos_order_items.qty',
+                    'pos_order_items.unit_price',
+                    'pos_order_items.line_total',
+                    'pos_orders.order_no',
+                    'pos_orders.customer_name',
+                    'pos_orders.created_by_name',
+                    'pos_orders.created_at as order_created_at',
+                    'pos_orders.completed_at as order_completed_at',
+                    'pos_orders.updated_at as order_updated_at'
+                )
+                ->get();
+
+            $orderIdsNeeded = $orderItemRows->pluck('pos_order_id')->unique()->values()->all();
+            $ordersMap = !empty($orderIdsNeeded)
+                ? \App\Models\PosOrder::with(['items', 'customer'])
+                    ->whereIn('id', $orderIdsNeeded)
+                    ->get()
+                    ->keyBy('id')
+                : collect();
+
+            foreach ($orderItemRows as $row) {
+                $tx = strtolower((string) ($row->transaction_type ?? 'sale'));
+                $entry = [
+                    'id' => $row->id,
+                    'order_id' => $row->pos_order_id,
+                    'order_no' => $row->order_no,
+                    'product_name' => $row->product_name ?: $product->name,
+                    'imei_serial_no' => $row->imei_serial_no ?: '',
+                    'customer_name' => $row->customer_name ?: 'N/A',
+                    'qty' => (int) ($row->qty ?? 1),
+                    'sale_price' => (float) ($row->unit_price ?? 0),
+                    'line_total' => (float) ($row->line_total ?? ((float) ($row->unit_price ?? 0) * (int) ($row->qty ?? 1))),
+                    'created_by_name' => $row->created_by_name ?: 'Staff',
+                    'order_date' => $row->order_created_at,
+                    'completed_date' => $row->order_completed_at ?: $row->order_updated_at ?: $row->order_created_at,
+                    'order' => $ordersMap->get($row->pos_order_id),
+                ];
+                if ($tx === 'return') {
+                    $returns->push($entry);
+                } elseif (in_array($tx, ['sale', 'replace'], true)) {
+                    $sales->push($entry);
+                }
+            }
+        }
+
         return response()->json([
             'status' => true,
             'data' => [
                 'is_serialized' => $isSerializedProduct,
                 'reserved_stock' => (int) ($product->stock_quantity ?? 0),
                 'purchases' => $purchases,
-                'sales' => [],
+                'sales' => $sales->values(),
                 'adjustments' => $adjustments,
-                'returns' => [],
+                'returns' => $returns->values(),
             ],
         ], 200);
     }
